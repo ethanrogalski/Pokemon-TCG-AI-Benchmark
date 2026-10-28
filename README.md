@@ -24,22 +24,24 @@ There are two projects:
 
 * **ptcg-play** is a web application written in Angular. It displays the game state and allows interaction with the server.
 
+* **ptcg-play-react** is twinleaf's newer React + Vite client (Node 20.19.x only). We spectate with the Angular client; see upstream's docs if you want to try this one.
+
 ### Server launch
 
 Server is a simple node.js application written in TypeScript. It uses express with websockets and [typeorm](https://typeorm.io/#/) for database access.
 
 Prerequisites:
-* Node.js 16 or 18 LTS (Node 20+ is not supported by current engine constraints)
+* Node.js 18.19+ and below 25. Upstream pins 20.19.0 in `.nvmrc`, which works for the server and both clients.
 * npm 7+
 * mysql-5 or sqlite-3
 
-If you are currently on a newer Node version (for example Node 25), switch to Node 16 or 18 before installing dependencies.
+If you are currently on Node 25, switch to 20.19.0 before installing dependencies.
 
 Example using `n`:
 
 ```
-npm install -g n
-n 18
+brew install n
+n 20.19.0
 ```
 
 If Node was installed through Homebrew, you may need to unlink it first:
