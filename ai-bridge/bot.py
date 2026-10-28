@@ -22,11 +22,13 @@ Settings can also come from .env: SERVER_URL, BOT_USERNAME, BOT_PASSWORD, DECK_I
 
 import argparse
 import base64
+import copy
 import json
 import os
 import sys
 import traceback
 import threading
+import engineio
 import socketio
 import requests
 from dotenv import load_dotenv
@@ -34,6 +36,7 @@ from dotenv import load_dotenv
 load_dotenv()
 
 from agent import get_ai_action, get_ai_prompt_response, generate_turn_plan, build_state_prompt
+from state_patch import apply_patch
 
 parser = argparse.ArgumentParser(description="AI bot that plays Pokemon TCG on a Twinleaf server.")
 parser.add_argument("-u", "--username", default=os.environ.get("BOT_USERNAME", "monkey1"), help="Bot account username")
@@ -55,7 +58,7 @@ FORMAT = args.format
 USE_TURN_PLAN = not args.no_plan
 
 PLAYER_TURN_PHASE = 2
-GAME_FINISHED_PHASE = 7
+GAME_FINISHED_PHASE = 7  # GamePhase.FINISHED (a tie is FINISHED with winner = 3; phase 8 is the turn's draw-card step)
 # CardTarget.player is relative to the acting player:
 #   BOTTOM_PLAYER (2) = the acting player's own Pokemon
 #   TOP_PLAYER    (1) = the opponent's Pokemon
@@ -63,6 +66,7 @@ MY_PLAYER_TYPE = 2
 OPP_PLAYER_TYPE = 1
 SLOT_MAP = {"BOARD": 0, "ACTIVE": 1, "BENCH": 2}
 MAX_ACTIONS_PER_TURN = 30
+MAX_PROMPT_RETRIES = 5  # rejected answers to one prompt before waiting for a new state (each retry is a model call)
 # Server errors that mean "try again on the next state change", not "this action is invalid"
 TRANSIENT_ERRORS = ("ACTION_IN_PROGRESS", "NOT_YOUR_TURN")
 REJECTED_HEADER = "This is a list of actions you have tried to take that have been rejected. Do not try to play these actions again. This list will clear once you perform an action that is valid and accepted by the server."
@@ -144,7 +148,12 @@ _current_context = None
 _current_turn_plan = None
 _waiting_for_prompt_ack = False  # True after sending resolvePrompt, until ack fires
 prompt_fail_count = 0            # consecutive rejections of the current prompt
-_state_lock = threading.Lock()   # only one stateChange processed at a time
+
+# The newest [players, state] for GAME_ID, kept current by every stateChange (full or diff).
+# _state_version counts updates; the worker thread acts on the newest one.
+_latest_state = None
+_state_version = 0
+_state_changed = threading.Condition()
 
 
 def _reset_game_state():
@@ -190,9 +199,13 @@ def resolve_prompt(prompt, players, game_state, my_index, card_names, card_looku
         return bot_deck
 
     if ptype == "Choose prize":
+        # Indices point into the non-empty prize slots; the server wants exactly
+        # min(count, prizes left), e.g. 1 when taking 2 prizes with 1 left.
         opts = prompt.get("options", {})
         count = opts.get("count", opts.get("max", opts.get("min", 1)))
-        return list(range(count))
+        target = players[1 - my_index] if opts.get("useOpponentPrizes") else players[my_index]
+        prizes_left = sum(1 for p in target.get("prizes", []) if p.get("cards"))
+        return list(range(min(count, prizes_left)))
 
     if ptype == "Shuffle deck":
         deck_cards = players[my_index].get("deck", {}).get("cards", [])
@@ -390,7 +403,7 @@ def _on_game_over():
     if args.game_id is not None:
         print("Exiting.")
         sio.disconnect()
-        sys.exit(0)
+        return
     _reset_game_state()
     if args.invite:
         print("Waiting for the next game invitation...")
@@ -398,138 +411,175 @@ def _on_game_over():
         _join_queue()
 
 
-# Runs on every stateChange from the server: answers any pending prompt first,
-# otherwise takes actions while it's our turn.
-def on_state_change(data):
-    if not _state_lock.acquire(blocking=False):
-        return  # another thread is already processing a stateChange — drop this one
+# Runs on the socket reader thread for every stateChange, in arrival order (see InOrderClient).
+# It only updates _latest_state — diffs must be applied in order and none may be skipped —
+# and wakes the worker. Anything slow here would stall acks, so the real work is in _state_worker.
+def on_state_change(game_id, data):
+    global _latest_state, _state_version
+    if game_id != GAME_ID:
+        return  # late update from a previous game
+    payload = json.loads(base64.b64decode(data["stateData"]).decode("utf-8"))
+    with _state_changed:
+        if data.get("isDiff"):
+            if _latest_state is None:
+                print("[state] diff arrived before a full state; asking the server to resend")
+                sio.emit("game:rejoin", {"gameId": game_id})
+                return
+            _latest_state = apply_patch(_latest_state, payload[0])
+        else:
+            _latest_state = payload
+        _state_version += 1
+        _state_changed.notify()
 
+
+def _wake_worker():
+    """Make the worker handle the current state again (e.g. to retry a rejected prompt)."""
+    global _state_version
+    with _state_changed:
+        _state_version += 1
+        _state_changed.notify()
+
+
+# Single worker thread: waits for a new state version and handles the newest one.
+# Intermediate states that arrive while it is busy (e.g. during a model call) are skipped,
+# but never lost — the next pass always sees the latest board.
+def _state_worker():
+    handled_version = 0
+    while True:
+        with _state_changed:
+            _state_changed.wait_for(lambda: _state_version != handled_version and _latest_state is not None)
+            handled_version = _state_version
+            players, game_state = copy.deepcopy(_latest_state)
+        try:
+            _handle_state(players, game_state)
+        except Exception:
+            print("[state worker error]")
+            traceback.print_exc()
+
+
+# Answers any pending prompt first, otherwise takes actions while it's our turn.
+def _handle_state(players, game_state):
     global actions_this_turn, last_turn_number, turn_passed, attack_committed
     global chat_sent_this_turn, supporter_played_this_turn, energy_attached_this_turn
     global last_sent_prompt_id, last_rejection, rejected_this_turn, last_prompt_rejection, last_rejected_prompt_id
     global _current_context, _current_turn_plan, _waiting_for_prompt_ack, prompt_fail_count
 
-    try:
-        raw_state = base64.b64decode(data["stateData"]).decode("utf-8")
-        parsed = json.loads(raw_state)
-        players = parsed[0]
-        game_state = parsed[1]
+    my_index = next((i for i, p in enumerate(players) if p["name"] == USERNAME), None)
+    if my_index is None:
+        return
 
-        my_index = next((i for i, p in enumerate(players) if p["name"] == USERNAME), None)
-        if my_index is None:
-            return
+    if game_state.get("phase") == GAME_FINISHED_PHASE:
+        winner = game_state.get("winner", -1)
+        winner_name = players[winner]["name"] if winner in (0, 1) else "draw"
+        print(f"Game over! Winner: {winner_name}.")
+        _on_game_over()
+        return
 
-        if game_state.get("phase") == GAME_FINISHED_PHASE:
-            winner = game_state.get("winner", -1)
-            winner_name = players[winner]["name"] if winner in (0, 1) else "draw"
-            print(f"Game over! Winner: {winner_name}.")
-            _on_game_over()
-            return
+    card_names = game_state.get("cardNames", [])
+    my_player_id = players[my_index].get("id")
+    _current_context = (players, game_state, my_index, card_names)
 
-        card_names = game_state.get("cardNames", [])
-        my_player_id = players[my_index].get("id")
-        _current_context = (players, game_state, my_index, card_names)
-
-        # Resolve any pending prompt first (can arrive in any phase)
-        prompts = game_state.get("prompts", [])
-        my_prompt = next(
-            (p for p in prompts if p.get("playerId") == my_player_id and p.get("result") is None),
-            None,
-        )
-        if my_prompt:
-            prompt_id = my_prompt.get("id")
-            if prompt_id == last_sent_prompt_id:
-                return  # already sent resolve for this ID, waiting for server
-            if prompt_id != last_rejected_prompt_id:
-                last_prompt_rejection = None  # different prompt — stale rejection doesn't apply
-                prompt_fail_count = 0
-            last_sent_prompt_id = prompt_id
-            _waiting_for_prompt_ack = True  # set before any prints so concurrent threads see it immediately
-            ptype = my_prompt.get("type", "")
-            print(f"[prompt] id={prompt_id} type={ptype} — {my_prompt.get('message', '')}")
-
-            # Dump full prompt for hard-to-debug types
-            if ptype in ("Choose cards", "Choose pokemon"):
-                opts = my_prompt.get("options", {})
-                cards_data = my_prompt.get("cards", {}).get("cards", [])
-                print(f"[prompt] RAW options={json.dumps(opts)}")
-                print(f"[prompt] RAW cards ({len(cards_data)} total)={json.dumps(cards_data[:20])}")
-                named = [(i, card_names[c] if isinstance(c, int) and c < len(card_names) else str(c))
-                         for i, c in enumerate(cards_data)]
-                print(f"[prompt] named cards: {named[:30]}")
-
-            result = resolve_prompt(my_prompt, players, game_state, my_index, card_names, card_lookup, last_prompt_rejection, prompt_fail_count=prompt_fail_count)
-            print(f"[prompt] sending result: {result!r}")
-
-            def on_resolve_ack(ack_data=None, *_):
-                global last_sent_prompt_id, last_prompt_rejection, last_rejected_prompt_id, _waiting_for_prompt_ack, prompt_fail_count
-                _waiting_for_prompt_ack = False
-                if _is_rejection(ack_data):
-                    print(f"[prompt] SERVER REJECTED resolvePrompt id={prompt_id}: {ack_data}")
-                    last_prompt_rejection = ack_data.get("data", str(ack_data)) if isinstance(ack_data, dict) else str(ack_data)
-                    last_rejected_prompt_id = prompt_id
-                    last_sent_prompt_id = None  # allow retry on next stateChange
-                    prompt_fail_count += 1
-                else:
-                    print(f"[prompt] SERVER ACCEPTED resolvePrompt id={prompt_id}")
-                    last_prompt_rejection = None
-                    last_rejected_prompt_id = None
-                    prompt_fail_count = 0
-
-            sio.emit("game:action:resolvePrompt", {"gameId": GAME_ID, "id": prompt_id, "result": result},
-                     callback=on_resolve_ack)
-            return
-        else:
-            last_sent_prompt_id = None
-
-        phase = game_state.get("phase")
-        active_player = game_state.get("activePlayer")
-        turn = game_state.get("turn", 0)
-
-        if phase != PLAYER_TURN_PHASE or active_player != my_index:
-            return
-
-        if turn < last_turn_number:
-            return  # stale stateChange from a previous turn — discard
-
-        if turn != last_turn_number:
-            actions_this_turn = 0
-            turn_passed = False
-            attack_committed = False
-            chat_sent_this_turn = False
-            supporter_played_this_turn = False
-            energy_attached_this_turn = False
-            last_rejection = None
-            rejected_this_turn = [REJECTED_HEADER]
-            _current_turn_plan = None
-            _waiting_for_prompt_ack = False
+    # Resolve any pending prompt first (can arrive in any phase)
+    prompts = game_state.get("prompts", [])
+    my_prompt = next(
+        (p for p in prompts if p.get("playerId") == my_player_id and p.get("result") is None),
+        None,
+    )
+    if my_prompt:
+        prompt_id = my_prompt.get("id")
+        if prompt_id == last_sent_prompt_id:
+            return  # already sent resolve for this ID, waiting for server
+        if prompt_id != last_rejected_prompt_id:
+            last_prompt_rejection = None  # different prompt — stale rejection doesn't apply
             prompt_fail_count = 0
-            last_turn_number = turn
+        last_sent_prompt_id = prompt_id
+        _waiting_for_prompt_ack = True  # set before any prints so concurrent threads see it immediately
+        ptype = my_prompt.get("type", "")
+        print(f"[prompt] id={prompt_id} type={ptype} — {my_prompt.get('message', '')}")
 
-        if _waiting_for_prompt_ack:
-            return
+        # Dump full prompt for hard-to-debug types
+        if ptype in ("Choose cards", "Choose pokemon"):
+            opts = my_prompt.get("options", {})
+            cards_data = my_prompt.get("cards", {}).get("cards", [])
+            print(f"[prompt] RAW options={json.dumps(opts)}")
+            print(f"[prompt] RAW cards ({len(cards_data)} total)={json.dumps(cards_data[:20])}")
+            named = [(i, card_names[c] if isinstance(c, int) and c < len(card_names) else str(c))
+                     for i, c in enumerate(cards_data)]
+            print(f"[prompt] named cards: {named[:30]}")
 
-        # Loop only on rejections — everything else waits for the next stateChange
-        while not attack_committed and not turn_passed:
-            result = _take_action(players, game_state, my_index, card_names)
-            if result != "retry":
-                break
+        result = resolve_prompt(my_prompt, players, game_state, my_index, card_names, card_lookup, last_prompt_rejection, prompt_fail_count=prompt_fail_count)
+        print(f"[prompt] sending result: {result!r}")
 
-    except Exception:
-        print("[on_state_change error]")
-        traceback.print_exc()
-    finally:
-        _state_lock.release()
+        def on_resolve_ack(ack_data=None, *_):
+            global last_sent_prompt_id, last_prompt_rejection, last_rejected_prompt_id, _waiting_for_prompt_ack, prompt_fail_count
+            _waiting_for_prompt_ack = False
+            if _is_rejection(ack_data):
+                print(f"[prompt] SERVER REJECTED resolvePrompt id={prompt_id}: {ack_data}")
+                last_prompt_rejection = ack_data.get("data", str(ack_data)) if isinstance(ack_data, dict) else str(ack_data)
+                last_rejected_prompt_id = prompt_id
+                last_sent_prompt_id = None  # allow a retry of this prompt
+                prompt_fail_count += 1
+                # The server sends no new state after a rejection, so wake the worker ourselves.
+                if prompt_fail_count < MAX_PROMPT_RETRIES:
+                    _wake_worker()
+                else:
+                    print(f"[prompt] giving up on prompt id={prompt_id} after {prompt_fail_count} rejections; waiting for the next state change")
+            else:
+                print(f"[prompt] SERVER ACCEPTED resolvePrompt id={prompt_id}")
+                last_prompt_rejection = None
+                last_rejected_prompt_id = None
+                prompt_fail_count = 0
+
+        sio.emit("game:action:resolvePrompt", {"gameId": GAME_ID, "id": prompt_id, "result": result},
+                 callback=on_resolve_ack)
+        return
+    else:
+        last_sent_prompt_id = None
+
+    phase = game_state.get("phase")
+    active_player = game_state.get("activePlayer")
+    turn = game_state.get("turn", 0)
+
+    if phase != PLAYER_TURN_PHASE or active_player != my_index:
+        return
+
+    if turn < last_turn_number:
+        return  # stale stateChange from a previous turn — discard
+
+    if turn != last_turn_number:
+        actions_this_turn = 0
+        turn_passed = False
+        attack_committed = False
+        chat_sent_this_turn = False
+        supporter_played_this_turn = False
+        energy_attached_this_turn = False
+        last_rejection = None
+        rejected_this_turn = [REJECTED_HEADER]
+        _current_turn_plan = None
+        _waiting_for_prompt_ack = False
+        prompt_fail_count = 0
+        last_turn_number = turn
+
+    if _waiting_for_prompt_ack:
+        return
+
+    # Loop only on rejections — everything else waits for the next stateChange
+    while not attack_committed and not turn_passed:
+        result = _take_action(players, game_state, my_index, card_names)
+        if result != "retry":
+            break
 
 
 # ---------------------------------------------------------
 # 8. Finding a game: matchmaking, invites, or rejoin
 # ---------------------------------------------------------
 def _join_game(game_id):
-    global GAME_ID
-    GAME_ID = game_id
+    global GAME_ID, _latest_state
+    with _state_changed:
+        GAME_ID = game_id
+        _latest_state = None
     _reset_game_state()
-    sio.on(f"game[{game_id}]:stateChange", on_state_change)
+    sio.on(f"game[{game_id}]:stateChange", lambda data: on_state_change(game_id, data))
     sio.emit("game:rejoin", {"gameId": game_id})
     print(f"Joined game {game_id}.")
 
@@ -549,7 +599,22 @@ def _join_queue():
         print("In queue. Waiting for a match...")
 
 
-sio = socketio.Client()
+class _InOrderEngineIOClient(engineio.Client):
+    # engineio normally runs every incoming message in its own thread, so two state diffs
+    # could be applied out of order. Deliver messages on the reader thread, in arrival order.
+    # Handlers must therefore never block (no _emit_sync, no model calls) — see on_state_change.
+    def _trigger_event(self, event, *args, **kwargs):
+        if event == "message":
+            kwargs["run_async"] = False
+        return super()._trigger_event(event, *args, **kwargs)
+
+
+class InOrderClient(socketio.Client):
+    def _engineio_client_class(self):
+        return _InOrderEngineIOClient
+
+
+sio = InOrderClient()
 
 
 @sio.on("matchmaking:gameCreated")
@@ -578,7 +643,8 @@ def connect():
     elif args.invite:
         print(f"Waiting for someone to challenge {USERNAME}...")
     else:
-        _join_queue()
+        # _join_queue waits for an ack, which arrives on this (reader) thread — run it elsewhere.
+        threading.Thread(target=_join_queue, daemon=True).start()
 
 
 @sio.event
@@ -590,6 +656,8 @@ def disconnect():
 def connect_error(data):
     print("Connection failed:", data)
 
+
+threading.Thread(target=_state_worker, daemon=True).start()
 
 sio.connect(
     f"{SERVER_URL}?token={token}",
