@@ -400,6 +400,9 @@ def _take_action(players, game_state, my_index, card_names):
 # 7. State change handler
 # ---------------------------------------------------------
 def _on_game_over():
+    global _latest_state
+    with _state_changed:
+        _latest_state = None  # a late wake (e.g. the final prompt's ack) must not replay the finished game
     if args.game_id is not None:
         print("Exiting.")
         sio.disconnect()
@@ -419,17 +422,41 @@ def on_state_change(game_id, data):
     if game_id != GAME_ID:
         return  # late update from a previous game
     payload = json.loads(base64.b64decode(data["stateData"]).decode("utf-8"))
+    if not data.get("isDiff"):
+        _install_full_state(game_id, payload)
+        return
     with _state_changed:
-        if data.get("isDiff"):
-            if _latest_state is None:
-                print("[state] diff arrived before a full state; asking the server to resend")
-                sio.emit("game:rejoin", {"gameId": game_id})
-                return
-            _latest_state = apply_patch(_latest_state, payload[0])
-        else:
-            _latest_state = payload
+        if _latest_state is None:
+            print("[state] diff arrived before a full state; asking the server to resend")
+            _request_full_state(game_id)
+            return
+        _latest_state = apply_patch(_latest_state, payload[0])
         _state_version += 1
         _state_changed.notify()
+
+
+def _install_full_state(game_id, payload):
+    global _latest_state, _state_version
+    with _state_changed:
+        if game_id != GAME_ID:
+            return
+        _latest_state = payload
+        _state_version += 1
+        _state_changed.notify()
+
+
+# A client that is already in the game gets no stateChange from game:rejoin; the full state
+# comes only in the ack, and the server resets its diff base to that state.
+def _request_full_state(game_id):
+    def on_rejoin_ack(ack_data=None, *_):
+        response = ack_data.get("data") if not _is_rejection(ack_data) and isinstance(ack_data, dict) else None
+        state_data = response.get("stateData") if isinstance(response, dict) else None
+        if not state_data:
+            print(f"[state] game:rejoin returned no state: {ack_data}")
+            return
+        _install_full_state(game_id, json.loads(base64.b64decode(state_data).decode("utf-8")))
+
+    sio.emit("game:rejoin", {"gameId": game_id}, callback=on_rejoin_ack)
 
 
 def _wake_worker():
@@ -529,6 +556,9 @@ def _handle_state(players, game_state):
                 last_prompt_rejection = None
                 last_rejected_prompt_id = None
                 prompt_fail_count = 0
+                # The resulting state arrives just before this ack, while the worker still saw
+                # _waiting_for_prompt_ack and skipped acting on it.
+                _wake_worker()
 
         sio.emit("game:action:resolvePrompt", {"gameId": GAME_ID, "id": prompt_id, "result": result},
                  callback=on_resolve_ack)
@@ -580,7 +610,7 @@ def _join_game(game_id):
         _latest_state = None
     _reset_game_state()
     sio.on(f"game[{game_id}]:stateChange", lambda data: on_state_change(game_id, data))
-    sio.emit("game:rejoin", {"gameId": game_id})
+    _request_full_state(game_id)
     print(f"Joined game {game_id}.")
 
 
@@ -642,6 +672,9 @@ def connect():
         _join_game(args.game_id)
     elif args.invite:
         print(f"Waiting for someone to challenge {USERNAME}...")
+    elif GAME_ID is not None:
+        print(f"Reconnected; rejoining game {GAME_ID}.")
+        _join_game(GAME_ID)
     else:
         # _join_queue waits for an ack, which arrives on this (reader) thread — run it elsewhere.
         threading.Thread(target=_join_queue, daemon=True).start()
