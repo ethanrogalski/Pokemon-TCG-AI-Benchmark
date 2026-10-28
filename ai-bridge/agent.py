@@ -72,10 +72,7 @@ def _parse_damage(dmg) -> int:
 
 
 def _effective_damage(base_dmg: int, attacker_info: dict, defender_info: dict) -> int:
-    attacker_types = set(
-        [attacker_info.get("cardType", 9)] +
-        list(attacker_info.get("additionalCardTypes") or [])
-    )
+    attacker_types = set(attacker_info.get("cardType") or [9])
     dmg = base_dmg
     for w in defender_info.get("weakness", []):
         if w.get("type") in attacker_types:
