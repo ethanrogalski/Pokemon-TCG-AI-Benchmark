@@ -1,4 +1,10 @@
 REJECTION_MESSAGES = {
+    "POWER_ALREADY_USED": (
+        "That Pokémon already used this Ability this turn. It cannot be used again until your next turn."
+    ),
+    "CANNOT_USE_POWER": (
+        "That Ability cannot be used right now. Read its text for what it needs."
+    ),
     "CAN_ONLY_SELECT_TWO_DIFFERENT_ENERGY_TYPES": (
         "You picked two energy cards of the SAME type. "
         "You must pick energy cards of DIFFERENT types (e.g. one Fire Energy and one Psychic Energy)."
@@ -59,3 +65,8 @@ REJECTION_MESSAGES = {
         "Your response did not match the expected format. Check the prompt instructions and input schema carefully."
     )
 }
+
+
+def explain_rejection(error) -> str:
+    """Plain-language reason for a server error code, or the code itself if we have none."""
+    return next((text for code, text in REJECTION_MESSAGES.items() if code in str(error)), str(error))

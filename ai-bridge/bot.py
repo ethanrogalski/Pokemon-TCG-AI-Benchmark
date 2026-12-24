@@ -3,7 +3,7 @@ bot.py — AI bot that logs into the Twinleaf server and plays Pokemon TCG using
 
 Replaces the old MCP.py / auto_monkey.py / mm_monkey.py scripts. Pick how the bot finds a game:
 
-    (default)       Join matchmaking. After each game, re-queue automatically.
+    (default)       Join matchmaking, play one game, then exit. Use --games N to play more.
     --invite        Wait for someone to challenge this account, accept with the chosen deck.
     --game-id N     Rejoin an existing game N, play it out, then exit.
 
@@ -17,6 +17,8 @@ Decks in the committed database.sq3:
     monkey1: 11 = Dragapult, 13 = Lucario
     monkey2: 12 = Dragapult, 10 = Lucario
 
+Everything printed is also saved to logs/<date>-<time>-<username>.log.
+
 Settings can also come from .env: SERVER_URL, BOT_USERNAME, BOT_PASSWORD, DECK_ID, FORMAT.
 """
 
@@ -28,6 +30,7 @@ import os
 import sys
 import traceback
 import threading
+import time
 import engineio
 import socketio
 import requests
@@ -36,6 +39,7 @@ from dotenv import load_dotenv
 load_dotenv()
 
 from agent import get_ai_action, get_ai_prompt_response, generate_turn_plan, build_state_prompt, UNANSWERABLE
+from prompts.rejection_messages import explain_rejection
 from state_patch import apply_patch
 
 parser = argparse.ArgumentParser(description="AI bot that plays Pokemon TCG on a Twinleaf server.")
@@ -46,10 +50,33 @@ parser.add_argument("-d", "--deck-id", type=int, default=int(os.environ["DECK_ID
 parser.add_argument("--server", default=os.environ.get("SERVER_URL", "http://localhost:8080"), help="Server URL")
 parser.add_argument("--format", type=int, default=int(os.environ.get("FORMAT", "1")), help="Matchmaking format (1=STANDARD)")
 parser.add_argument("--no-plan", action="store_true", help="Skip the once-per-turn planning call to the model")
+parser.add_argument("--games", type=int, default=1, help="How many games to play before exiting (each one costs model calls)")
+parser.add_argument("--log-dir", default=os.path.join(os.path.dirname(os.path.abspath(__file__)), "logs"), help="Folder for the saved log")
 mode = parser.add_mutually_exclusive_group()
 mode.add_argument("--invite", action="store_true", help="Wait for game invitations instead of joining matchmaking")
 mode.add_argument("--game-id", type=int, help="Rejoin this existing game, then exit when it ends")
 args = parser.parse_args()
+
+
+class _Tee:
+    """Copies everything written to a stream into the log file, flushed at once so a crash loses nothing."""
+    def __init__(self, stream, log_file):
+        self._stream, self._log_file = stream, log_file
+
+    def write(self, text):
+        self._log_file.write(text)
+        self._log_file.flush()
+        return self._stream.write(text)
+
+    def __getattr__(self, name):
+        return getattr(self._stream, name)
+
+
+os.makedirs(args.log_dir, exist_ok=True)
+LOG_PATH = os.path.join(args.log_dir, f"{time.strftime('%Y%m%d-%H%M%S')}-{args.username}.log")
+_log_file = open(LOG_PATH, "a", encoding="utf-8")
+sys.stdout, sys.stderr = _Tee(sys.stdout, _log_file), _Tee(sys.stderr, _log_file)
+print(f"Saving this log to {LOG_PATH}")
 
 SERVER_URL = args.server
 USERNAME = args.username
@@ -144,6 +171,9 @@ energy_attached_this_turn = False
 last_sent_prompt_id = None
 last_rejection = None
 rejected_this_turn = [REJECTED_HEADER]
+failed_this_turn = []            # actions the server accepted but whose effect then failed; kept until the turn ends
+last_action = None               # (short description, card or ability text) of the newest action sent this turn
+games_played = 0
 last_prompt_rejection = None
 last_rejected_prompt_id = None
 _current_context = None
@@ -162,7 +192,9 @@ def _reset_game_state():
     global actions_this_turn, last_turn_number, turn_passed, attack_committed
     global chat_sent_this_turn, supporter_played_this_turn, energy_attached_this_turn
     global last_sent_prompt_id, last_rejection, rejected_this_turn, last_prompt_rejection, last_rejected_prompt_id
-    global _current_context, _current_turn_plan, _waiting_for_prompt_ack, prompt_fail_count
+    global _current_context, _current_turn_plan, _waiting_for_prompt_ack, prompt_fail_count, failed_this_turn, last_action
+    failed_this_turn = []
+    last_action = None
     actions_this_turn = 0
     last_turn_number = -1
     turn_passed = False
@@ -190,7 +222,7 @@ def _reset_game_state():
 # - "Choose prize" = pick the first prize(s)
 # - "Shuffle deck" = shuffle all cards in deck
 # - Everything else is sent to the AI
-def resolve_prompt(prompt, players, game_state, my_index, card_names, card_lookup, last_rejection=None, prompt_fail_count=0):
+def resolve_prompt(prompt, players, game_state, my_index, card_names, card_lookup, last_rejection=None, prompt_fail_count=0, source=None):
     ptype = prompt.get("type", "")
 
     if ptype in ("Alert", "Coin flip", "WaitPrompt", "Show mulligan", "Show cards", "Confirm cards"):
@@ -213,7 +245,7 @@ def resolve_prompt(prompt, players, game_state, my_index, card_names, card_looku
         deck_cards = players[my_index].get("deck", {}).get("cards", [])
         return list(range(len(deck_cards)))
 
-    return get_ai_prompt_response(prompt, players, game_state, my_index, card_names, card_lookup, last_rejection=last_rejection, prompt_fail_count=prompt_fail_count)
+    return get_ai_prompt_response(prompt, players, game_state, my_index, card_names, card_lookup, last_rejection=last_rejection, prompt_fail_count=prompt_fail_count, source=source)
 
 
 def _is_rejection(ack_data):
@@ -260,8 +292,9 @@ def _handle_rejection(description, ack_data):
     print(f"[action] REJECTED {reason}")
     if error in TRANSIENT_ERRORS:
         return "wait"
-    rejected_this_turn.append(reason)
-    last_rejection = reason
+    explained = f"{description} rejected: {explain_rejection(error)}"
+    rejected_this_turn.append(explained)
+    last_rejection = explained
     return "retry"
 
 
@@ -271,13 +304,45 @@ def _record_accepted_action():
     rejected_this_turn = [REJECTED_HEADER]
 
 
+def _describe_action(name, params, me, card_names):
+    """(short description, card text) of an action, to explain the questions and errors it leads to."""
+    where = f"{params.get('target_slot', 'ACTIVE')} {params.get('bench_index', '')}".strip()
+    if name == "play_card":
+        hand, i = me["hand"]["cards"], params.get("hand_index", 0)
+        card = card_names[hand[i]] if i in range(len(hand)) and hand[i] in range(len(card_names)) else "a card"
+        return f"playing {card}", card_lookup.get(card, {}).get("text", "")
+    if name in ("use_ability", "attack"):
+        used = params.get("ability_name" if name == "use_ability" else "attack_name", "")
+        on_bench = name == "use_ability" and params.get("target_slot") == "BENCH"
+        bench_index = params.get("bench_index", 0)
+        slot = me["active"] if not on_bench else me["bench"][bench_index] if bench_index in range(len(me["bench"])) else {}
+        cards = [card_lookup.get(card_names[c], {}) for c in slot.get("cards", []) if c in range(len(card_names))]
+        texts = [p.get("text", "") for c in cards for p in (c.get("powers") or []) + (c.get("attacks") or []) if p.get("name") == used]
+        return f"{used} ({where})", texts[-1] if texts else ""
+    return name, ""
+
+
+def _prompt_source(prompt, my_turn, card_names):
+    """The card text behind a question, so the model knows the rules its answer must follow."""
+    card = prompt.get("sourceCard")
+    card_id = card.get("id", card.get("index")) if isinstance(card, dict) else card
+    if isinstance(card_id, int) and card_id in range(len(card_names)):
+        name = card_names[card_id]
+        text = card_lookup.get(name, {}).get("text", "")
+    elif my_turn and last_action:
+        name, text = last_action
+    else:
+        return None
+    return f"{name}: {text}" if text else None
+
+
 # Emits one action, waits for the server ack, and returns:
 #   "done"  = turn is over (attacked or passed)
 #   "wait"  = wait for the next stateChange with the updated board
 #   "retry" = action was rejected, ask the AI again with the same board
 def _take_action(players, game_state, my_index, card_names):
     global turn_passed, attack_committed, chat_sent_this_turn
-    global supporter_played_this_turn, energy_attached_this_turn, last_rejection, _current_turn_plan
+    global supporter_played_this_turn, energy_attached_this_turn, last_rejection, _current_turn_plan, last_action
 
     if attack_committed or turn_passed:
         return "done"
@@ -310,10 +375,11 @@ def _take_action(players, game_state, my_index, card_names):
         supporter_played_this_turn=supporter_played_this_turn,
         energy_attached_this_turn=energy_attached_this_turn,
         turn_plan_text=_current_turn_plan,
-        rejected_this_turn=rejected_this_turn,
+        rejected_this_turn=rejected_this_turn + failed_this_turn,
         attack_previews=attack_previews,
     )
     last_rejection = None
+    last_action = _describe_action(action_name, action_input, players[my_index], card_names)
 
     if action_name == "play_card":
         hand_index = action_input.get("hand_index", 0)
@@ -415,13 +481,13 @@ def _take_action(players, game_state, my_index, card_names):
 # 7. State change handler
 # ---------------------------------------------------------
 def _on_game_over():
-    global _latest_state
+    global _latest_state, games_played
     with _state_changed:
         _latest_state = None  # a late wake (e.g. the final prompt's ack) must not replay the finished game
-    if args.game_id is not None:
-        print("Exiting.")
-        sio.disconnect()
-        return
+    games_played += 1
+    if args.game_id is not None or games_played >= args.games:
+        print(f"Played {games_played} game(s). Exiting. Log saved to {LOG_PATH}")
+        os._exit(0)  # the game is over and saved; sio.disconnect() here can print a socket error from its writer thread
     _reset_game_state()
     if args.invite:
         print("Waiting for the next game invitation...")
@@ -474,6 +540,12 @@ def _request_full_state(game_id):
     sio.emit("game:rejoin", {"gameId": game_id}, callback=on_rejoin_ack)
 
 
+def _prompt_is_open(prompt_id):
+    with _state_changed:
+        prompts = _latest_state[1].get("prompts", []) if _latest_state else []
+        return any(p.get("id") == prompt_id and p.get("result") is None for p in prompts)
+
+
 def _wake_worker():
     """Make the worker handle the current state again (e.g. to retry a rejected prompt)."""
     global _state_version
@@ -515,7 +587,7 @@ def _handle_state(players, game_state):
     global actions_this_turn, last_turn_number, turn_passed, attack_committed
     global chat_sent_this_turn, supporter_played_this_turn, energy_attached_this_turn
     global last_sent_prompt_id, last_rejection, rejected_this_turn, last_prompt_rejection, last_rejected_prompt_id
-    global _current_context, _current_turn_plan, _waiting_for_prompt_ack, prompt_fail_count
+    global _current_context, _current_turn_plan, _waiting_for_prompt_ack, prompt_fail_count, failed_this_turn, last_action
 
     my_index = next((i for i, p in enumerate(players) if p["name"] == USERNAME), None)
     if my_index is None:
@@ -548,6 +620,7 @@ def _handle_state(players, game_state):
         last_sent_prompt_id = prompt_id
         _waiting_for_prompt_ack = True  # set before any prints so concurrent threads see it immediately
         ptype = my_prompt.get("type", "")
+        my_turn = game_state.get("activePlayer") == my_index
         print(f"[prompt] id={prompt_id} type={ptype} — {my_prompt.get('message', '')}")
 
         # Dump full prompt for hard-to-debug types
@@ -560,7 +633,11 @@ def _handle_state(players, game_state):
                      for i, c in enumerate(cards_data)]
             print(f"[prompt] named cards: {named[:30]}")
 
-        result = resolve_prompt(my_prompt, players, game_state, my_index, card_names, card_lookup, last_prompt_rejection, prompt_fail_count=prompt_fail_count)
+        source = _prompt_source(my_prompt, my_turn, card_names)
+        if source:
+            print(f"[prompt] asked by {source}")
+        result = resolve_prompt(my_prompt, players, game_state, my_index, card_names, card_lookup, last_prompt_rejection, prompt_fail_count=prompt_fail_count,
+                                source=source)
         if result is UNANSWERABLE:
             _waiting_for_prompt_ack = False
             _give_up_on_prompt(my_prompt, "(no handler)")
@@ -572,9 +649,21 @@ def _handle_state(players, game_state):
             _waiting_for_prompt_ack = False
             if _is_rejection(ack_data):
                 print(f"[prompt] SERVER REJECTED resolvePrompt id={prompt_id}: {ack_data}")
-                last_prompt_rejection = ack_data.get("data", str(ack_data)) if isinstance(ack_data, dict) else str(ack_data)
+                error = ack_data.get("data", str(ack_data)) if isinstance(ack_data, dict) else str(ack_data)
+                last_sent_prompt_id = None
+                if not _prompt_is_open(prompt_id):
+                    # A card's own check failed after the server took the answer. It has dropped the question, its id
+                    # can be reused by an unrelated one, and play goes on.
+                    last_prompt_rejection = None
+                    last_rejected_prompt_id = None
+                    prompt_fail_count = 0
+                    if my_turn and last_action:
+                        failed_this_turn.append(f"{last_action[0]} failed: {explain_rejection(error)} It is over, so do not repeat it this turn.")
+                        print(f"[prompt] question dropped by the server; {failed_this_turn[-1]}")
+                    _wake_worker()
+                    return
+                last_prompt_rejection = error
                 last_rejected_prompt_id = prompt_id
-                last_sent_prompt_id = None  # allow a retry of this prompt
                 prompt_fail_count += 1
                 # The server sends no new state after a rejection, so wake the worker ourselves.
                 if prompt_fail_count < MAX_PROMPT_RETRIES:
@@ -619,6 +708,8 @@ def _handle_state(players, game_state):
         energy_attached_this_turn = False
         last_rejection = None
         rejected_this_turn = [REJECTED_HEADER]
+        failed_this_turn = []
+        last_action = None
         _current_turn_plan = None
         _waiting_for_prompt_ack = False
         prompt_fail_count = 0

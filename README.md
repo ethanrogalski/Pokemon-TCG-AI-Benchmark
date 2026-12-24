@@ -175,7 +175,7 @@ In Terminal 2, run:
     uv run python bot.py -u monkey2 -p monkey2 -d 12
 ```
 
-By default `bot.py` joins matchmaking. Use `--invite` to wait for a challenge instead, or `--game-id N` to rejoin an existing game. Run `uv run python bot.py --help` for all options.
+By default `bot.py` joins matchmaking, plays one game, then exits. Add `--games N` to play more. Each bot saves everything it prints to `ai-bridge/logs/<date>-<time>-<username>.log`. Use `--invite` to wait for a challenge instead, or `--game-id N` to rejoin an existing game. Run `uv run python bot.py --help` for all options.
 
 On Twinleaf, click spectate and join the game (it'll say join).
 

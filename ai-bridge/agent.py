@@ -57,6 +57,8 @@ def _energy_name(code) -> str:
         return CARD_TYPE_NAMES.get(code, str(code))
     return str(code)
 
+ABILITY_USED = 0  # BoardEffect.ABILITY_USED
+
 def _condition_name(code) -> str:
     if isinstance(code, int):
         return CONDITION_NAMES.get(code, str(code))
@@ -66,7 +68,7 @@ _PROMPT_PATH = _os.path.join(_os.path.dirname(__file__), "prompts", "pokemon_tcg
 with open(_PROMPT_PATH, encoding="utf-8") as _f:
     SYSTEM_PROMPT = _f.read()
 
-from prompts.rejection_messages import REJECTION_MESSAGES
+from prompts.rejection_messages import explain_rejection
 from prompts.tools import build_action_tools
 
 
@@ -165,7 +167,24 @@ def describe_pokemon_slot(poke_list, card_names, card_lookup):
         "payable_attacks": poke_list.get("payableAttacks") or [],
         "weakness": card_info.get("weakness") or [],
         "resistance": card_info.get("resistance") or [],
+        "ability_used": ABILITY_USED in (poke_list.get("boardEffect") or []),
     }
+
+
+def find_evolutions(slot, player, turn, card_names, card_lookup) -> list[str]:
+    """Hand cards that can evolve this Pokemon right now. The server lists which hand cards are playable at all."""
+    poke = describe_pokemon_slot(slot, card_names, card_lookup)
+    if not poke or (slot.get("pokemonPlayedTurn", 0) >= turn and not slot.get("canEvolveThisTurn")):
+        return []
+    base_name = card_lookup.get(poke["name"], {}).get("name")
+    playable = set(player.get("playableCardIds") or [])
+    found = []
+    for i, card_id in enumerate(player["hand"]["cards"]):
+        name = get_card_name(card_id, card_names)
+        if card_id in playable and base_name and card_lookup.get(name, {}).get("evolvesFrom") == base_name:
+            found.append(f"{name} (hand_index {i})")
+    return found
+
 
 # Takes game state and turns it into string describing the current situation.
 # Fed into Claude.
@@ -223,8 +242,9 @@ def build_state_prompt(players, game_state, my_index, card_names, card_lookup, s
         effect = f" — {text}" if text else ""
         return f"    {a['name']} [{a.get('damage', '?')} dmg, cost: {cost_str}]{effect}"
 
-    def _fmt_ability(p):
-        return f"    [Ability] {p.get('name', '?')}: {p.get('text', '')}"
+    def _fmt_ability(p, used):
+        note = " (ALREADY USED this turn)" if used else ""
+        return f"    [Ability] {p.get('name', '?')}{note}: {p.get('text', '')}"
 
     def _fmt_retreat(retreat):
         if not retreat:
@@ -236,7 +256,7 @@ def build_state_prompt(players, game_state, my_index, card_names, card_lookup, s
             f"{_energy_name(m.get('type'))} ({default if m.get('value') is None else format(m['value'], '+d')})" for m in mods
         ) or "none"
 
-    def _append_pokemon_lines(lines, poke, is_mine=True):
+    def _append_pokemon_lines(lines, poke, is_mine=True, slot=None):
         hp_note = f" (includes {poke['hp_bonus']:+d} from card effects)" if poke["hp_bonus"] else ""
         lines += [
             f"  {poke['name']} | HP: {poke['hp']}{hp_note} | Damage taken: {poke['damage']} "
@@ -247,9 +267,12 @@ def build_state_prompt(players, game_state, my_index, card_names, card_lookup, s
             f"  Resistance: {_fmt_type_mods(poke['resistance'], '-30')}",
             f"  Conditions: {', '.join(_condition_name(c) for c in poke['conditions']) if poke['conditions'] else 'none'}",
         ]
+        evolutions = find_evolutions(slot, me, turn, card_names, card_lookup) if slot else []
+        if evolutions:
+            lines.append(f"  CAN EVOLVE NOW with: {', '.join(evolutions)}")
         if poke["abilities"]:
             lines.append("  Abilities:")
-            lines += [_fmt_ability(p) for p in poke["abilities"]]
+            lines += [_fmt_ability(p, poke["ability_used"]) for p in poke["abilities"]]
         if poke["attacks"]:
             lines.append("  Attacks:")
             if is_mine:
@@ -261,7 +284,7 @@ def build_state_prompt(players, game_state, my_index, card_names, card_lookup, s
 
 
     if my_active:
-        _append_pokemon_lines(lines, my_active, is_mine=True)
+        _append_pokemon_lines(lines, my_active, is_mine=True, slot=me["active"])
     else:
         lines.append("  (none - you must play a Basic Pokemon to Active)")
 
@@ -269,7 +292,7 @@ def build_state_prompt(players, game_state, my_index, card_names, card_lookup, s
     if my_bench:
         for slot_i, b in my_bench:
             lines.append(f"  [bench_index={slot_i}]")
-            _append_pokemon_lines(lines, b, is_mine=True)
+            _append_pokemon_lines(lines, b, is_mine=True, slot=me["bench"][slot_i])
     else:
         lines.append("  (empty)")
 
@@ -589,6 +612,19 @@ def _answer_damage_transfer(prompt, players, my_index, card_names, card_lookup, 
     return [{"from": _cardtarget(targets[i]), "to": _cardtarget(targets[j])} for i, j in out]
 
 
+def _matches_filter(info, prompt_filter) -> bool:
+    """Whether the server lets a prompt with this filter take the card (port of matchesPromptFilter in ptcg-server)."""
+    for key, wanted in (prompt_filter or {}).items():
+        if key in ("cardType", "tags"):
+            field = "provides" if key == "cardType" and info.get("superType") == 3 else key
+            have = info.get(field) or []
+            if not set(wanted if isinstance(wanted, list) else [wanted]) <= set(have if isinstance(have, list) else [have]):
+                return False
+        elif info.get(key) != wanted:
+            return False
+    return True
+
+
 def _energy_choices(prompt, players, my_index, card_names, card_lookup):
     """Attached energy the prompt may take. index is the position in the Pokemon's `cards` list, which is what the server decodes."""
     opts = prompt.get("options") or {}
@@ -605,7 +641,7 @@ def _energy_choices(prompt, players, my_index, card_names, card_lookup):
             info = card_lookup.get(name, {})
             if info.get("superType") != 3 or ci in blocked_map.get(t["key"], ()):
                 continue
-            if any(k in info and info[k] != v for k, v in flt.items() if k in ("superType", "energyType", "name")):
+            if not _matches_filter(info, flt):
                 continue
             choices.append({"target": ti, "card_index": ci, "desc": f"{name} on {t['desc']}"})
     return targets, choices
@@ -696,12 +732,13 @@ def _answer_order_cards(prompt, card_names, state_summary, message):
 # Many prompt types
 # Show mulligan, show cards, select, selectOption, confirm cards, choose cards, choose pokemon
 # Should also add attach energy
-def get_ai_prompt_response(prompt, players, game_state, my_index, card_names, card_lookup, last_rejection=None, prompt_fail_count=0):
+def get_ai_prompt_response(prompt, players, game_state, my_index, card_names, card_lookup, last_rejection=None, prompt_fail_count=0, source=None):
     ptype = prompt.get("type", "")
     message = prompt.get("message", "Make a choice.")
+    if source:
+        message = f"This question comes from {source}\nFollow that card text when you answer.\n\n{message}"
     if last_rejection:
-        explanation = next((v for k, v in REJECTION_MESSAGES.items() if k in str(last_rejection)), f"Server rejected your answer: {last_rejection}")
-        message = f"PREVIOUS ANSWER REJECTED — {explanation}\nYou must choose differently.\n\n{message}"
+        message = f"PREVIOUS ANSWER REJECTED — {explain_rejection(last_rejection)}\nYou must choose differently.\n\n{message}"
     opts = prompt.get("options", {})
     state_summary = build_state_prompt(players, game_state, my_index, card_names, card_lookup)
 
@@ -742,9 +779,6 @@ def get_ai_prompt_response(prompt, players, game_state, my_index, card_names, ca
 
     elif ptype == "Choose cards":
         cards_data = prompt.get("cards", {}).get("cards", [])
-        prompt_filter = prompt.get("filter", {})
-        filter_super = prompt_filter.get("superType")
-        filter_trainer = prompt_filter.get("trainerType")
         min_count = opts.get("min", 0)
         max_count = opts.get("max", 1)
         max_basics = opts.get("maxBasics")      # None = no limit
@@ -758,11 +792,8 @@ def get_ai_prompt_response(prompt, players, game_state, my_index, card_names, ca
                 continue
             name = get_card_name(card_id, card_names)
             info = card_lookup.get(name)
-            if info is not None:
-                if filter_super and info.get("superType") != filter_super:
-                    continue
-                if filter_trainer is not None and info.get("trainerType") != filter_trainer:
-                    continue
+            if info is not None and not _matches_filter(info, prompt.get("filter")):
+                continue
             eligible.append((i, name, info))
 
         print(f"[prompt] Choose cards: {len(eligible)} eligible of {len(cards_data)}, min={min_count} max={max_count}")
