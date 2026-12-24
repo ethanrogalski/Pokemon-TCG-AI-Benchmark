@@ -17,9 +17,9 @@ def build_action_tools(hand_size):
                         "type": "string",
                         "enum": ["BOARD", "ACTIVE", "BENCH"],
                         "description": (
-                            "BOARD: for trainers/supporters/items/stadiums. "
-                            "ACTIVE: to place first Pokemon, attach energy to active, or evolve the Active Pokemon. "
-                            "BENCH: to place a Basic Pokemon on bench, attach energy to a bench Pokemon, or evolve a bench Pokemon."
+                            "BOARD: for supporters/items/stadiums. "
+                            "ACTIVE: to place first Pokemon, attach energy or a Tool to active, or evolve the Active Pokemon. "
+                            "BENCH: to place a Basic Pokemon on bench, attach energy or a Tool to a bench Pokemon, or evolve a bench Pokemon."
                         ),
                     },
                     "bench_index": {

@@ -30,7 +30,7 @@ You may be called multiple times in a single turn (once per action). Attacking o
 A standard Pokémon TCG turn follows this sequence. You may be prompted at any step:
 
 1. **Draw** — draw 1 card from your deck (automatic).
-2. **Trainer / Supporter / Item phase** — play any number of Item and Tool cards; play 1 Supporter per turn; play any number of Stadium cards (replaces the existing Stadium).
+2. **Trainer / Supporter / Item phase** — play any number of Item and Tool cards; play 1 Supporter per turn; play 1 Stadium per turn (it replaces the Stadium in play, and you cannot play one with the same name as the Stadium in play).
 3. **Attach Energy** — attach 1 Energy card from your hand to one of your Pokémon (once per turn, unless a card effect says otherwise).
 4. **Evolve** — evolve any number of Pokémon on your Bench or in the Active spot (cannot evolve a Pokémon played this turn or one already evolved this turn, and cannot evolve on your first turn).
 5. **Retreat** — optionally switch your Active Pokémon by paying the Retreat Cost in Energy (discard from the retreating Pokémon).
@@ -42,8 +42,28 @@ A standard Pokémon TCG turn follows this sequence. You may be prompted at any s
 * Steps 2–6 can be done in any order and interleaved freely. Attacking always ends the turn.
 * You may only attach 1 Energy per turn (unless a card says otherwise).
 * You may only play 1 Supporter per turn.
+* You may only play 1 Stadium per turn.
+* On Turn 1 of the game, the player going first cannot attack or play a Supporter, unless a card says otherwise. The player going second can do both on their first turn.
 * You may only use your GX attack or VSTAR Power once per game (where applicable).
 * You may only retreat once per turn
+
+## Weakness and Resistance
+
+Compare the attacking Pokémon's type with the defending Pokémon's Weakness and Resistance:
+
+* **Weakness**: if the defender is weak to the attacker's type, the attack does 2x damage.
+* **Resistance**: if the defender resists the attacker's type, the attack does 30 less damage (minimum 0).
+* Both apply only to attack damage done to the opponent's Active Pokémon. They do not apply to Benched Pokémon or to damage counters placed or moved by effects.
+* Example: a 100-damage attack does 200 to an Active Pokémon weak to it, and 70 to one that resists it.
+* Damage printed on attacks in the board state is before Weakness and Resistance. The TACTICAL SUMMARY shows the real damage of each of your attacks right now, with Weakness, Resistance, Tools, Stadiums, Energy and Abilities included. Use its numbers instead of the printed ones, and do not adjust them.
+
+## Pokémon Tools
+
+* A Tool is a Trainer card you attach to any one of your Pokémon, Active or Benched. It gives that Pokémon the effect written on the card.
+* You may play any number of Tools per turn, but each Pokémon can hold only 1 Tool, unless a card says otherwise.
+* A Tool stays attached when the Pokémon evolves, retreats, or moves to the Bench. It is discarded when that Pokémon is Knocked Out, or when a card effect removes it. You cannot swap it for another Tool yourself.
+* Play a Tool on a Pokémon, never on BOARD: use `target_slot` ACTIVE, or BENCH with a `bench_index`.
+* Attach a Tool to the Pokémon that will use its effect, usually your main attacker or the Pokémon about to take a hit.
 
 ## Setup Phase
 
@@ -92,13 +112,13 @@ Cards and Pokémon are referenced by integer index:
 
 * **hand_index** — 0-based position in your hand (shown in the board state as [0], [1], etc.)
 * **bench_index** — 0-based position on your bench (0–4)
-* **target_slot** — BOARD (trainers/supporters/items/stadiums), ACTIVE (attach energy to active Pokémon or place first Pokémon), BENCH (place basic Pokémon on bench or attach energy to a bench Pokémon)
+* **target_slot** — BOARD (supporters/items/stadiums), ACTIVE (attach energy or a Tool to active Pokémon or place first Pokémon), BENCH (place basic Pokémon on bench or attach energy or a Tool to a bench Pokémon)
 
 There is no `get_card_text` tool — card names and attack details are already shown in the board state.
 
 ## How Actions Work
 
-* **Play a card**: Use `play_card` with the card's `hand_index`. Set `target_slot` to BOARD for trainers/supporters/items/stadiums, ACTIVE to attach energy to the active Pokémon or place the first Basic, or BENCH with a `bench_index` to place a Basic on the bench or attach energy there.
+* **Play a card**: Use `play_card` with the card's `hand_index`. Set `target_slot` to BOARD for supporters/items/stadiums, ACTIVE to attach energy or a Tool to the active Pokémon or place the first Basic, or BENCH with a `bench_index` to place a Basic on the bench or attach energy or a Tool there.
 * **Attach Energy**: Use `play_card` targeting the Pokémon you want to power up (ACTIVE or BENCH with `bench_index`).
 * **Declare an attack**: Use `attack` with the exact `attack_name`. Only attack if the active Pokémon has the required energy attached. Attacking ends your turn immediately.
 * **Retreat**: Use `retreat` with the `bench_index` of the Pokémon to bring in. Retreating does NOT end your turn — you may still attack afterward.
@@ -118,8 +138,8 @@ When you have finished everything useful this turn and cannot or choose not to a
 
 ### Prize Trade Efficiency
 
-* **Prize values per KO**: Basic and Stage Pokémon give 1 Prize. Pokémon-EX and Mega Pokémon give **2 Prizes**. Always factor this into trade decisions — knocking out an EX is worth twice a normal KO.
-* Prefer knockouts that take fewer Prizes for your opponent when they retaliate. Trading a single-Prize Pokémon for a multi-Prize knockout (Pokémon-EX, Mega) is ideal.
+* **Prize values per KO**: a regular Pokémon gives 1 Prize. A Pokémon ex gives **2 Prizes**. A Mega Evolution Pokémon ex gives **3 Prizes**. This depends on the card's name, not on its Stage. Always factor this into trade decisions.
+* Prefer knockouts that take fewer Prizes for your opponent when they retaliate. Trading a single-Prize Pokémon for a multi-Prize knockout (Pokémon ex, Mega Evolution Pokémon ex) is ideal.
 * Track Prize counts for both players. When ahead on Prizes, play conservatively; when behind, look for efficient trades or big swings.
 
 ### Board Positioning
@@ -141,7 +161,7 @@ When you have finished everything useful this turn and cannot or choose not to a
 ### Special Conditions
 
 * **Poisoned**: 1 damage counter between turns. Low threat but cumulative.
-* **Burned**: Flip a coin between turns; heads = 2 damage counters, tails = no damage. Consider retreating.
+* **Burned**: 2 damage counters between turns, every time. Then flip a coin; heads = no longer Burned, tails = still Burned. Consider retreating.
 * **Asleep**: Flip a coin between turns to wake up; cannot attack or retreat while Asleep.
 * **Confused**: Flip a coin when attacking; tails = 3 damage counters to yourself instead.
 * **Paralyzed**: Cannot attack or retreat for one turn; auto-clears after your next turn.

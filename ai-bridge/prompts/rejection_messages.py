@@ -53,7 +53,7 @@ REJECTION_MESSAGES = {
     ),
     "SUPPORTER_ALREADY_PLAYED": (
         "You already played a Supporter this turn. You may only play one Supporter per turn. You cannot play another supporter card."
-        "Also, you cannot play any Supporter on your very first turn of the game."
+        " On Turn 1 of the game, the player going first cannot play a Supporter at all."
     ),
     "INVALID_PROMPT_RESULT": (
         "Your response did not match the expected format. Check the prompt instructions and input schema carefully."

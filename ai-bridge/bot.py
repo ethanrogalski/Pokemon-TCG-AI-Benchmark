@@ -35,7 +35,7 @@ from dotenv import load_dotenv
 
 load_dotenv()
 
-from agent import get_ai_action, get_ai_prompt_response, generate_turn_plan, build_state_prompt
+from agent import get_ai_action, get_ai_prompt_response, generate_turn_plan, build_state_prompt, UNANSWERABLE
 from state_patch import apply_patch
 
 parser = argparse.ArgumentParser(description="AI bot that plays Pokemon TCG on a Twinleaf server.")
@@ -66,7 +66,7 @@ MY_PLAYER_TYPE = 2
 OPP_PLAYER_TYPE = 1
 SLOT_MAP = {"BOARD": 0, "ACTIVE": 1, "BENCH": 2}
 MAX_ACTIONS_PER_TURN = 30
-MAX_PROMPT_RETRIES = 5  # rejected answers to one prompt before waiting for a new state (each retry is a model call)
+MAX_PROMPT_RETRIES = 5  # rejected answers to one prompt before giving up on it (each retry is a model call)
 # Server errors that mean "try again on the next state change", not "this action is invalid"
 TRANSIENT_ERRORS = ("ACTION_IN_PROGRESS", "NOT_YOUR_TURN")
 REJECTED_HEADER = "This is a list of actions you have tried to take that have been rejected. Do not try to play these actions again. This list will clear once you perform an action that is valid and accepted by the server."
@@ -94,6 +94,8 @@ try:
         cards_list = data.get("cardsInfo", {}).get("cards", []) if isinstance(data, dict) else data
         for c in cards_list:
             key = c.get("fullName") or c.get("name", "")
+            if "_trainerType" in c:  # the engine serializes the private field behind its trainerType getter
+                c["trainerType"] = c["_trainerType"]
             if key:
                 card_lookup[key] = c
         print(f"Loaded {len(card_lookup)} cards.")
@@ -238,6 +240,15 @@ def _emit_sync(event_name, data, timeout=10):
     return result[0]
 
 
+def _preview_attacks():
+    """Ask the server what my Active's payable attacks would do right now."""
+    ack = _emit_sync("game:previewAttacks", {"gameId": GAME_ID})
+    if _is_rejection(ack):
+        print(f"[preview] no attack previews: {ack}")
+        return None
+    return ack.get("data") if isinstance(ack, dict) else None
+
+
 # ---------------------------------------------------------
 # 6. Action dispatcher
 # ---------------------------------------------------------
@@ -280,11 +291,14 @@ def _take_action(players, game_state, my_index, card_names):
         sio.emit("game:action:passTurn", {"gameId": GAME_ID})
         return "done"
 
+    attack_previews = _preview_attacks()
+
     if USE_TURN_PLAN and actions_this_turn == 0 and _current_turn_plan is None:
         state_for_plan = build_state_prompt(
             players, game_state, my_index, card_names, card_lookup,
             supporter_played_this_turn=supporter_played_this_turn,
             energy_attached_this_turn=energy_attached_this_turn,
+            attack_previews=attack_previews,
         )
         _current_turn_plan = generate_turn_plan(state_for_plan)
         if _current_turn_plan:
@@ -297,6 +311,7 @@ def _take_action(players, game_state, my_index, card_names):
         energy_attached_this_turn=energy_attached_this_turn,
         turn_plan_text=_current_turn_plan,
         rejected_this_turn=rejected_this_turn,
+        attack_previews=attack_previews,
     )
     last_rejection = None
 
@@ -484,6 +499,17 @@ def _state_worker():
             traceback.print_exc()
 
 
+def _give_up_on_prompt(prompt, why):
+    """The game waits on this prompt forever, so cancel it if allowed, else concede so the game ends and is recorded."""
+    reason = f"could not answer {prompt.get('type', '')} {why}"
+    if (prompt.get("options") or {}).get("allowCancel"):
+        print(f"[prompt] cancelling id={prompt.get('id')}: {reason}")
+        sio.emit("game:action:resolvePrompt", {"gameId": GAME_ID, "id": prompt.get("id"), "result": None})
+        return
+    print(f"[prompt] conceding game {GAME_ID}: {reason}")
+    sio.emit("game:concede", {"gameId": GAME_ID}, callback=lambda ack=None, *_: print(f"[prompt] concede ack: {ack}"))
+
+
 # Answers any pending prompt first, otherwise takes actions while it's our turn.
 def _handle_state(players, game_state):
     global actions_this_turn, last_turn_number, turn_passed, attack_committed
@@ -535,6 +561,10 @@ def _handle_state(players, game_state):
             print(f"[prompt] named cards: {named[:30]}")
 
         result = resolve_prompt(my_prompt, players, game_state, my_index, card_names, card_lookup, last_prompt_rejection, prompt_fail_count=prompt_fail_count)
+        if result is UNANSWERABLE:
+            _waiting_for_prompt_ack = False
+            _give_up_on_prompt(my_prompt, "(no handler)")
+            return
         print(f"[prompt] sending result: {result!r}")
 
         def on_resolve_ack(ack_data=None, *_):
@@ -550,7 +580,7 @@ def _handle_state(players, game_state):
                 if prompt_fail_count < MAX_PROMPT_RETRIES:
                     _wake_worker()
                 else:
-                    print(f"[prompt] giving up on prompt id={prompt_id} after {prompt_fail_count} rejections; waiting for the next state change")
+                    _give_up_on_prompt(my_prompt, f"after {prompt_fail_count} rejections")
             else:
                 print(f"[prompt] SERVER ACCEPTED resolvePrompt id={prompt_id}")
                 last_prompt_rejection = None
@@ -572,6 +602,10 @@ def _handle_state(players, game_state):
 
     if phase != PLAYER_TURN_PHASE or active_player != my_index:
         return
+
+    if "payableAttacks" not in players[my_index].get("active", {}):
+        print("The game server is out of date: it does not send payableAttacks. In ptcg-server run `npm run compile`, then restart it.")
+        os._exit(1)  # sys.exit would only end this worker thread and leave the game hanging
 
     if turn < last_turn_number:
         return  # stale stateChange from a previous turn — discard
