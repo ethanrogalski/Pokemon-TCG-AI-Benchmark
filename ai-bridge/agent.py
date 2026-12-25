@@ -188,7 +188,7 @@ def find_evolutions(slot, player, turn, card_names, card_lookup) -> list[str]:
 
 # Takes game state and turns it into string describing the current situation.
 # Fed into Claude.
-def build_state_prompt(players, game_state, my_index, card_names, card_lookup, supporter_played_this_turn=False, energy_attached_this_turn=False, attack_previews=None):
+def build_state_prompt(players, game_state, my_index, card_names, card_lookup, supporter_played_this_turn=False, energy_attached_this_turn=False, attack_previews=None, blocked_abilities=None):
     me = players[my_index]
     opp = players[1 - my_index]
 
@@ -196,13 +196,15 @@ def build_state_prompt(players, game_state, my_index, card_names, card_lookup, s
     my_prizes = sum(len(p.get("cards", [])) for p in me.get("prizes", []))
     opp_prizes = sum(len(p.get("cards", [])) for p in opp.get("prizes", []))
 
+    playable = me.get("playableCardIds") if game_state.get("activePlayer") == my_index else None
     hand_lines = []
     for i, card_id in enumerate(me["hand"]["cards"]):
         name = get_card_name(card_id, card_names)
         info = card_lookup.get(name, {})
         card_text = info.get("text", "").replace("\n", " ").strip()
         text_suffix = f" — {card_text}" if card_text and info.get("superType") != 1 else ""  # skip text for Pokemon (shown via attacks/abilities)
-        hand_lines.append(f"  [{i}] {name} ({card_type_label(info)}){text_suffix}")
+        note = " CANNOT PLAY NOW" if playable is not None and card_id not in playable else ""
+        hand_lines.append(f"  [{i}] {name} ({card_type_label(info)}){note}{text_suffix}")
 
     my_active = describe_pokemon_slot(me.get("active"), card_names, card_lookup)
     my_bench = [
@@ -242,8 +244,11 @@ def build_state_prompt(players, game_state, my_index, card_names, card_lookup, s
         effect = f" — {text}" if text else ""
         return f"    {a['name']} [{a.get('damage', '?')} dmg, cost: {cost_str}]{effect}"
 
-    def _fmt_ability(p, used):
-        note = " (ALREADY USED this turn)" if used else ""
+    blocked = {(b["slot"], b["index"], b["ability"]) for b in blocked_abilities or []}
+
+    def _fmt_ability(p, used, position):
+        cannot_use = position is not None and (*position, p.get("name")) in blocked
+        note = " (ALREADY USED this turn)" if used else " (CANNOT USE NOW)" if cannot_use else ""
         return f"    [Ability] {p.get('name', '?')}{note}: {p.get('text', '')}"
 
     def _fmt_retreat(retreat):
@@ -256,7 +261,7 @@ def build_state_prompt(players, game_state, my_index, card_names, card_lookup, s
             f"{_energy_name(m.get('type'))} ({default if m.get('value') is None else format(m['value'], '+d')})" for m in mods
         ) or "none"
 
-    def _append_pokemon_lines(lines, poke, is_mine=True, slot=None):
+    def _append_pokemon_lines(lines, poke, is_mine=True, slot=None, position=None):
         hp_note = f" (includes {poke['hp_bonus']:+d} from card effects)" if poke["hp_bonus"] else ""
         lines += [
             f"  {poke['name']} | HP: {poke['hp']}{hp_note} | Damage taken: {poke['damage']} "
@@ -272,7 +277,7 @@ def build_state_prompt(players, game_state, my_index, card_names, card_lookup, s
             lines.append(f"  CAN EVOLVE NOW with: {', '.join(evolutions)}")
         if poke["abilities"]:
             lines.append("  Abilities:")
-            lines += [_fmt_ability(p, poke["ability_used"]) for p in poke["abilities"]]
+            lines += [_fmt_ability(p, poke["ability_used"], position) for p in poke["abilities"]]
         if poke["attacks"]:
             lines.append("  Attacks:")
             if is_mine:
@@ -284,7 +289,7 @@ def build_state_prompt(players, game_state, my_index, card_names, card_lookup, s
 
 
     if my_active:
-        _append_pokemon_lines(lines, my_active, is_mine=True, slot=me["active"])
+        _append_pokemon_lines(lines, my_active, is_mine=True, slot=me["active"], position=(1, 0))
     else:
         lines.append("  (none - you must play a Basic Pokemon to Active)")
 
@@ -292,7 +297,7 @@ def build_state_prompt(players, game_state, my_index, card_names, card_lookup, s
     if my_bench:
         for slot_i, b in my_bench:
             lines.append(f"  [bench_index={slot_i}]")
-            _append_pokemon_lines(lines, b, is_mine=True, slot=me["bench"][slot_i])
+            _append_pokemon_lines(lines, b, is_mine=True, slot=me["bench"][slot_i], position=(2, slot_i))
     else:
         lines.append("  (empty)")
 
@@ -338,40 +343,6 @@ def build_state_prompt(players, game_state, my_index, card_names, card_lookup, s
                 card_text = info.get("text", "")
                 result.append(f"  {name}{count_str} ({card_type_label(info)}){': ' + card_text if card_text else ''}")
         return result
-
-    # Build evolution opportunities: match hand evolution cards to in-play Pokemon they can evolve
-    evo_lines = []
-    in_play = []
-    if my_active:
-        in_play.append(("ACTIVE", None, my_active["name"]))
-    for slot_i, b in my_bench:
-        in_play.append(("BENCH", slot_i, b["name"]))
-
-    for i, card_id in enumerate(me["hand"]["cards"]):
-        name = get_card_name(card_id, card_names)
-        info = card_lookup.get(name, {})
-        if info.get("superType") != 1:
-            continue
-        evolves_from = info.get("evolvesFrom", "")
-        if not evolves_from:
-            continue
-        for slot_label, bench_idx, in_play_name in in_play:
-            if in_play_name.lower() == evolves_from.lower():
-                target = slot_label if slot_label == "ACTIVE" else f"BENCH slot {bench_idx}"
-                final_attacks = info.get("attacks", [])
-                min_cost = min((len(a.get("cost", [])) for a in final_attacks), default="?")
-                evo_lines.append(
-                    f"  Hand [{i}] {name} can evolve your {in_play_name} ({target}) — "
-                    f"use play_card(hand_index={i}, target_slot='{slot_label}'"
-                    + (f", bench_index={bench_idx}" if bench_idx is not None else "")
-                    + f") | {name} cheapest attack costs {min_cost} energy"
-                )
-
-    if evo_lines:
-        lines += ["", "EVOLUTION OPPORTUNITIES (use these before attaching energy or attacking):"]
-        lines += evo_lines
-    else:
-        lines += ["", "EVOLUTION OPPORTUNITIES: none available this turn"]
 
     lines += ["", "YOUR DISCARD PILE:"]
     lines += _fmt_discard(me)
@@ -1179,12 +1150,13 @@ def get_ai_prompt_response(prompt, players, game_state, my_index, card_names, ca
     return UNANSWERABLE
 
 
-def get_ai_action(players, game_state, my_index, card_names, card_lookup, actions_taken=0, last_rejection=None, chat_sent_this_turn=False, supporter_played_this_turn=False, energy_attached_this_turn=False, turn_plan_text=None, rejected_this_turn=None, attack_previews=None):
+def get_ai_action(players, game_state, my_index, card_names, card_lookup, actions_taken=0, last_rejection=None, chat_sent_this_turn=False, supporter_played_this_turn=False, energy_attached_this_turn=False, turn_plan_text=None, rejected_this_turn=None, attack_previews=None, blocked_abilities=None):
     state_prompt = build_state_prompt(
         players, game_state, my_index, card_names, card_lookup,
         supporter_played_this_turn=supporter_played_this_turn,
         energy_attached_this_turn=energy_attached_this_turn,
         attack_previews=attack_previews,
+        blocked_abilities=blocked_abilities,
     )
     print(f"\n{state_prompt}\n")
 
@@ -1198,7 +1170,7 @@ def get_ai_action(players, game_state, my_index, card_names, card_lookup, action
         prompt_parts.append(turn_plan_text)
     if rejected_this_turn and len(rejected_this_turn) > 1:
         rejected_str = "\n".join(f"  - {r}" for r in rejected_this_turn)
-        prompt_parts.append(f"REJECTED THIS TURN — do NOT attempt any of these again:\n{rejected_str}")
+        prompt_parts.append(f"REFUSED THIS TURN:\n{rejected_str}")
     elif last_rejection:
         prompt_parts.append(f"LAST ACTION REJECTED: {last_rejection}\nChoose a different action.")
     prompt_parts.append(

@@ -96,7 +96,7 @@ MAX_ACTIONS_PER_TURN = 30
 MAX_PROMPT_RETRIES = 5  # rejected answers to one prompt before giving up on it (each retry is a model call)
 # Server errors that mean "try again on the next state change", not "this action is invalid"
 TRANSIENT_ERRORS = ("ACTION_IN_PROGRESS", "NOT_YOUR_TURN")
-REJECTED_HEADER = "This is a list of actions you have tried to take that have been rejected. Do not try to play these actions again. This list will clear once you perform an action that is valid and accepted by the server."
+REJECTED_HEADER = "The server refused these actions this turn. Do not try one again unless the board has changed so that its reason no longer applies."
 
 # ---------------------------------------------------------
 # 1. Login
@@ -272,11 +272,11 @@ def _emit_sync(event_name, data, timeout=10):
     return result[0]
 
 
-def _preview_attacks():
-    """Ask the server what my Active's payable attacks would do right now."""
-    ack = _emit_sync("game:previewAttacks", {"gameId": GAME_ID})
+def _ask_simulator(event_name):
+    """Ask the server what would happen if I acted right now (see preview-attacks.ts in ptcg-server)."""
+    ack = _emit_sync(event_name, {"gameId": GAME_ID})
     if _is_rejection(ack):
-        print(f"[preview] no attack previews: {ack}")
+        print(f"[preview] no answer to {event_name}: {ack}")
         return None
     return ack.get("data") if isinstance(ack, dict) else None
 
@@ -293,15 +293,15 @@ def _handle_rejection(description, ack_data):
     if error in TRANSIENT_ERRORS:
         return "wait"
     explained = f"{description} rejected: {explain_rejection(error)}"
-    rejected_this_turn.append(explained)
+    if explained not in rejected_this_turn:
+        rejected_this_turn.append(explained)
     last_rejection = explained
     return "retry"
 
 
 def _record_accepted_action():
-    global actions_this_turn, rejected_this_turn
+    global actions_this_turn
     actions_this_turn += 1
-    rejected_this_turn = [REJECTED_HEADER]
 
 
 def _describe_action(name, params, me, card_names):
@@ -356,7 +356,8 @@ def _take_action(players, game_state, my_index, card_names):
         sio.emit("game:action:passTurn", {"gameId": GAME_ID})
         return "done"
 
-    attack_previews = _preview_attacks()
+    attack_previews = _ask_simulator("game:previewAttacks")
+    blocked_abilities = _ask_simulator("game:blockedAbilities")
 
     if USE_TURN_PLAN and actions_this_turn == 0 and _current_turn_plan is None:
         state_for_plan = build_state_prompt(
@@ -364,6 +365,7 @@ def _take_action(players, game_state, my_index, card_names):
             supporter_played_this_turn=supporter_played_this_turn,
             energy_attached_this_turn=energy_attached_this_turn,
             attack_previews=attack_previews,
+            blocked_abilities=blocked_abilities,
         )
         _current_turn_plan = generate_turn_plan(state_for_plan)
         if _current_turn_plan:
@@ -377,6 +379,7 @@ def _take_action(players, game_state, my_index, card_names):
         turn_plan_text=_current_turn_plan,
         rejected_this_turn=rejected_this_turn + failed_this_turn,
         attack_previews=attack_previews,
+        blocked_abilities=blocked_abilities,
     )
     last_rejection = None
     last_action = _describe_action(action_name, action_input, players[my_index], card_names)
@@ -397,7 +400,7 @@ def _take_action(players, game_state, my_index, card_names):
             "target": {"player": MY_PLAYER_TYPE, "slot": slot, "index": bench_index},
         })
         if _is_rejection(ack_data):
-            return _handle_rejection(f"play_card(hand={hand_index} '{card_name}', slot={action_input.get('target_slot')})", ack_data)
+            return _handle_rejection(f"play_card('{card_name}', slot={action_input.get('target_slot')}{f' {bench_index}' if slot == SLOT_MAP['BENCH'] else ''})", ack_data)
 
         _record_accepted_action()
         if is_supporter:
@@ -449,7 +452,7 @@ def _take_action(players, game_state, my_index, card_names):
             "target": {"player": MY_PLAYER_TYPE, "slot": slot, "index": bench_index},
         })
         if _is_rejection(ack_data):
-            return _handle_rejection(f"use_ability({ability_name!r})", ack_data)
+            return _handle_rejection(f"use_ability({ability_name!r}, {action_input.get('target_slot')} {bench_index})", ack_data)
 
         _record_accepted_action()
         print(f"[action] use_ability {ability_name!r} accepted")

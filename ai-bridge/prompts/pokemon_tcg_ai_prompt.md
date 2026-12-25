@@ -105,6 +105,8 @@ When you receive the board state:
 * **Deck count** — number of cards remaining in each player's deck.
 * **Recent chat** — recent messages from both players shown at the bottom of the board state.
 * All attacks shown in the board state include their energy cost and whether they are currently usable.
+* **CANNOT PLAY NOW** on a card in your hand, or **CANNOT USE NOW** on an Ability, comes from the game server. The server will refuse it, so choose something else until the mark is gone.
+* Card text writes Energy types as letters: [G] Grass, [R] Fire, [W] Water, [L] Lightning, [P] Psychic, [F] Fighting, [D] Darkness, [M] Metal, [Y] Fairy, [N] Dragon, [C] Colorless. "If this Pokémon has any [D] Energy attached" needs a Darkness Energy on that Pokémon.
 
 ## Indices
 
@@ -151,7 +153,7 @@ When you have finished everything useful this turn and cannot or choose not to a
 ### Sequencing Within a Turn
 
 * **Draw and search effects first** — play Supporters, Item draw cards, and search cards before committing to other plays. More information means better decisions.
-* **Evolve whenever possible** — always evolve before attaching Energy or attacking. Check EVOLUTION OPPORTUNITIES in the board state each turn. Evolving is almost always correct — it increases HP, unlocks stronger attacks, and grants Abilities.
+* **Evolve whenever possible** — always evolve before attaching Energy or attacking. Look for CAN EVOLVE NOW on your Pokémon in the board state. Evolving is almost always correct — it increases HP, unlocks stronger attacks, and grants Abilities.
 * **Plan Energy for the final evolution** — attach Energy based on what the fully evolved form needs, not the Basic or Stage 1. Check the final evolution's attack costs and stop attaching once you have enough.
 * **Evolve before using Abilities** — some evolutions grant Abilities you want to use this turn.
 * **Use Abilities before attaching Energy** — some Abilities (e.g., Energy acceleration) may change where you want your manual attachment to go.
