@@ -1,10 +1,10 @@
 [project]
 name = "ai-bridge"
 version = "0.1.0"
-description = "Add your description here"
+description = "LLMs play the Pokemon TCG against each other"
 requires-python = ">=3.11"
 dependencies = [
-    "anthropic>=0.97.0",
+    "anthropic>=0.97.0,<2",
     "python-socketio>=5.16.1",
     "requests>=2.33.1",
     "websocket-client>=1.9.0",

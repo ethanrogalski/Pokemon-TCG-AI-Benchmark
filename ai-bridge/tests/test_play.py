@@ -1,0 +1,178 @@
+"""Whole games on the real engine. The model is replaced by a stand-in, so nothing here costs money.
+
+    uv run python -m unittest discover tests
+"""
+import io
+import json
+import os
+import random
+import re
+import sys
+import threading
+import unittest
+from contextlib import redirect_stdout
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
+
+import anthropic
+import httpx
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import board
+import play
+from engine import Engine
+from service import Service, ServiceError, choose_service
+
+DECKS = ["dragapult", "lucario"]
+
+
+class StandIn:
+    """Answers like the Anthropic client. `answers(n, options)` gives the option for call n."""
+
+    def __init__(self, answers):
+        self.messages = self
+        self.requests = []
+        self._answers = answers
+
+    def create(self, **request):
+        self.requests.append(request)
+        name = request["tool_choice"]["name"]
+        if name == "plan_turn":
+            given = {"situation": "even", "steps": ["attach", "attack"]}
+        else:
+            numbers = re.findall(r"^  (\d+): ", request["messages"][0]["content"].split("OPTIONS:")[-1], re.M)
+            given = {"reason": "because", "option": self._answers(len(self.requests), len(numbers))}
+        usage = SimpleNamespace(input_tokens=10, output_tokens=2, cache_read_input_tokens=5, cache_creation_input_tokens=0)
+        return SimpleNamespace(content=[SimpleNamespace(type="tool_use", name=name, input=given)], usage=usage)
+
+
+class PlayTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.engine = Engine()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.engine.__exit__()
+
+    def game(self, names, client=None, seed=5, plan=True):
+        with redirect_stdout(io.StringIO()):
+            return play.play_game(self.engine, names, DECKS, seed, plan, client and Service("bedrock", client))
+
+    def test_models_play_a_whole_game(self):
+        r = random.Random(1)
+        client = StandIn(lambda _, n: r.randrange(n))
+        record = self.game(["haiku", "sonnet"], client)
+        self.assertEqual(record["status"], "finished", record["reason"])
+        self.assertEqual([p["fallbacks"] for p in record["players"]], [0, 0])
+        self.assertEqual({q["model"] for q in client.requests}, {p["model"] for p in record["players"]})
+        self.assertEqual(sum(p["calls"] for p in record["players"]), len(client.requests))
+
+    def test_each_model_sees_only_its_own_cards(self):
+        r = random.Random(2)
+        client = StandIn(lambda _, n: r.randrange(n))
+        self.game(["haiku", "sonnet"], client)
+        for q in client.requests:
+            own, foe = ("Dragapult ex", "Mega Lucario ex") if "haiku" in q["model"] else ("Mega Lucario ex", "Dragapult ex")
+            self.assertIn(own, q["system"][0]["text"])
+            self.assertNotIn(foe, q["system"][0]["text"])
+
+    def test_bad_answers_end_in_a_safe_choice(self):
+        for bad in (99, -1, None, "2", True):
+            record = self.game(["haiku", "random"], StandIn(lambda *_: bad))
+            self.assertEqual(record["status"], "finished", record["reason"])
+            me = record["players"][0]
+            self.assertGreater(me["fallbacks"], 0)
+            self.assertEqual(me["bad_answers"], 3 * me["fallbacks"])
+
+    def test_a_failing_model_service_stops_the_game_without_a_winner(self):
+        def fail(*_):
+            request = httpx.Request("POST", "http://test")
+            raise anthropic.PermissionDeniedError("no access", response=httpx.Response(403, request=request), body=None)
+        record = self.game(["haiku", "random"], StandIn(fail), plan=False)
+        self.assertEqual((record["status"], record["winner"]), ("aborted", None))
+        self.assertIn("no access", record["reason"])
+
+    def test_a_saved_game_can_be_replayed(self):
+        for names in (["random", "random"], ["random", "rules"], ["rules", "rules"]):
+            record = self.game(names, seed=8)
+            with redirect_stdout(io.StringIO()):
+                view = self.engine.view(play.replay(self.engine, record), 0)
+            self.assertEqual((view["result"]["text"], view["turn"]), (record["reason"], record["turns"]))
+
+    def test_damage_counters_explain_that_picks_go_down_the_list(self):
+        client = StandIn(lambda _, n: 0)
+        for seed in range(1, 40):
+            r = random.Random(seed)
+            client._answers = lambda _, n: r.randrange(n)
+            self.game(["haiku", "random"], client, seed)
+            asked = [q["messages"][0]["content"] for q in client.requests if "for a damage counter" in q["messages"][0]["content"].split("DECISION:")[-1]]
+            if asked:
+                return self.assertTrue(all("the options above it are gone" in a for a in asked))
+        self.fail("no game asked for damage counters")
+
+    def test_deck_lists_have_60_cards(self):
+        for path in (play.HERE / "decks").glob("*.txt"):
+            self.assertEqual(board.parse_deck(path.read_text(encoding="utf-8"), self.engine.cards).total(), 60, path.name)
+
+    def test_the_key_in_use_decides_who_pays(self):
+        keys = {"AWS_BEARER_TOKEN_BEDROCK": "a", "AWS_REGION": "us-east-1", "ANTHROPIC_API_KEY": "c"}
+
+        def chosen(*names, wanted=None, **more):
+            with mock.patch.dict(os.environ, {k: keys[k] for k in names} | more, clear=True):
+                return choose_service(wanted).name
+
+        bedrock, claude = ("AWS_BEARER_TOKEN_BEDROCK", "AWS_REGION"), ("ANTHROPIC_API_KEY",)
+        self.assertEqual(chosen(*bedrock), "bedrock")
+        self.assertEqual(chosen(*claude), "claude")
+        self.assertEqual(chosen(*bedrock, *claude, wanted="claude"), "claude")
+        self.assertEqual(chosen(*bedrock, *claude, MODEL_PROVIDER="bedrock"), "bedrock")
+        for names, wanted in (((), None), ((*bedrock, *claude), None), (bedrock, "claude"), (claude, "bedrock")):
+            with self.assertRaises(ServiceError):
+                chosen(*names, wanted=wanted)
+
+    def test_a_game_through_the_claude_platform_client(self):
+        """The real SDK client sends real requests, to a server on this computer."""
+        seen = []
+
+        class Api(BaseHTTPRequestHandler):
+            def do_POST(self):
+                q = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                seen.append((self.path, self.headers["X-Api-Key"], q))
+                plan = "plan your whole turn" in q["messages"][0]["content"]
+                call = ("plan_turn", {"situation": "even", "steps": ["attack"]}) if plan else ("choose_option", {"reason": "x", "option": 0})
+                body = json.dumps({
+                    "id": "msg_1", "type": "message", "role": "assistant", "model": q["model"], "stop_reason": "tool_use",
+                    "stop_sequence": None, "usage": {"input_tokens": 3, "output_tokens": 1},
+                    "content": [{"type": "tool_use", "id": "toolu_1", "name": call[0], "input": call[1]}]}).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *_):
+                pass
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Api)
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        env = {"ANTHROPIC_API_KEY": "test-key", "ANTHROPIC_BASE_URL": f"http://127.0.0.1:{server.server_port}"}
+        with mock.patch.dict(os.environ, env, clear=True):
+            service = choose_service("claude")
+        with redirect_stdout(io.StringIO()):
+            record = play.play_game(self.engine, ["haiku", "sonnet"], DECKS, 5, True, service)
+        self.assertEqual(record["status"], "finished", record["reason"])
+        self.assertEqual([(p["provider"], p["model"], p["fallbacks"]) for p in record["players"]],
+                         [("claude", "claude-haiku-4-5", 0), ("claude", "claude-sonnet-5-6", 0)])
+        self.assertEqual({(path, key) for path, key, _ in seen}, {("/v1/messages", "test-key")})
+        # Claude 5 models reject a forced tool.
+        self.assertEqual({(q["model"], q["tool_choice"]["type"]) for _, _, q in seen},
+                         {("claude-haiku-4-5", "tool"), ("claude-sonnet-5-6", "auto")})
+
+
+if __name__ == "__main__":
+    unittest.main()

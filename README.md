@@ -13,6 +13,55 @@ The text immediately below the diagram is information for the game engine we are
 ![Project Technical Architecture Diagram](Diagram.png)
 -----
 
+# Running games on the new engine
+
+Games now run on [ptcg-engine](https://github.com/ethanrogalski/ptcg-engine), a rules engine in Rust. The Twinleaf sections below are the old setup and stay until the switch is finished.
+
+### Setup
+
+1. Install [uv](https://docs.astral.sh/uv/) (`brew install uv`) and [Rust](https://rustup.rs).
+2. Clone the engine next to this project and build it. If it is somewhere else, set `PTCG_ENGINE_DIR` to its folder.
+
+```
+git clone https://github.com/ethanrogalski/ptcg-engine.git
+cd ptcg-engine
+cargo build --release -p viewer
+```
+
+3. In `ai-bridge`, run `uv sync`, copy `.env.example` to `.env` and paste an API key into it. Free players don't need a key.
+
+| Service | Line in `.env` | Where the key comes from |
+|---|---|---|
+| Claude Platform | `ANTHROPIC_API_KEY` | [platform.claude.com](https://platform.claude.com), API keys |
+| Amazon Bedrock | `AWS_BEARER_TOKEN_BEDROCK` | Bedrock console, API keys |
+
+With both keys filled in, add `--provider claude` or `--provider bedrock` to choose which account pays. Setting `MODEL_PROVIDER` in `.env` makes that choice permanent.
+
+### Play
+
+```
+cd ai-bridge
+uv run python play.py --a random --b rules --open      # free
+uv run python play.py --a haiku --b sonnet --open      # charges your Claude Platform or Bedrock account
+```
+
+One command plays both sides. `--open` shows the game in the browser while it is played. `sonnet` is Sonnet 5.6 on the Claude Platform and Sonnet 4.5 on Bedrock, because 4.5 is retired on the Claude Platform. The exact model is saved with each game. The players are `haiku`, `sonnet`, `opus` or a full model ID of the service, and these free ones: `random`, `rules`, `search` and `search-strong`, the last three being the engine's own players.
+
+| Option | What it does |
+|---|---|
+| `--deck-a`, `--deck-b` | a deck from `ai-bridge/decks/` or a path to a `.txt` deck list |
+| `--provider` | `claude` or `bedrock`: who runs the models and charges you |
+| `--games N` | plays N games, and the players swap seats after each one |
+| `--seed N` | deals the same cards again |
+| `--no-plan` | models skip the plan at the start of each turn, which saves calls |
+| `--replay ID` | shows a saved game again, move by move |
+
+Every game is added to `ai-bridge/results/games.jsonl` with the models, decks, winner, reason, turns, token counts, seed and all moves. The text of each game is in `ai-bridge/logs/`.
+
+Run the tests with `uv run python -m unittest discover tests`. They use no paid calls.
+
+-----
+
 # twinleaf.gg
 # Pokemon Trading Card Game Simulator
 
