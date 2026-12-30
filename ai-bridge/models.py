@@ -12,16 +12,3 @@ MODELS = {
     # Sonnet 4.5 is retired on the Claude Platform, so "sonnet" is a newer model there.
     "claude": {"haiku": "claude-haiku-4-5", "sonnet": "claude-sonnet-5-6", "opus": "claude-opus-4-7"},
 }
-
-# Active model used by the old twinleaf bot (bot.py)
-ACTIVE_MODEL = HAIKU
-
-
-# Info for decks
-# -------------monkey1-------------
-# 13 - fighter lucario
-# 11 - dragapult
-# ---------------monkey2-------------
-# 12 - dragapult
-# 10 - fighter lucario
-

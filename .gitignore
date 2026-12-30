@@ -52,15 +52,8 @@ blackbox.py
 
 # Node.js
 node_modules
-ptcg-server/node_modules
-ptcg-play/node_modules
-ptcg-server/node_modules/.cache
-ptcg-server/.nyc_output
-ptcg-server/.nyc_output/processinfo/index.json
 
 # Output
-ptcg-server/output
-ptcg-server/dist
 
 # PTCGO local extract dumps / venv (reference only; do not ship)
 tools/ptcgo-extract/.venv/
@@ -70,13 +63,10 @@ tools/ptcgo-extract/out/
 scripts/jp-card-images/
 
 # Specific Sets
-ptcg-server/src/sets/set-test/
 /.kiro
 /.freebuff
 MEMORY_OPTIMIZATION_GUIDE.md
 frontend-cleanup-report.md
-ptcg-server/implementedCardIds.json
-ptcg-server/generate-implemented-card-ids-json.js
 fetch-set-cards.sh
 fetch-all-sets.sh
 
