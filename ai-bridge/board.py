@@ -33,12 +33,22 @@ def card_text(card):
 
 
 def parse_deck(text, cards):
-    """Deck list lines such as '4 Dreepy ASC 158' as a Counter of card numbers."""
-    by_code = {code: d for d, card in enumerate(cards) if card for code in card["codes"]}
+    """Deck list lines such as '4 Dreepy ASC 158' as a Counter of card numbers. Reads them as the engine does
+    (`sim/src/deck.rs`): by set code, and by name for Trainers and Energy whose printing it doesn't know."""
+    by_code, by_name = {}, {}
+    for d, card in enumerate(cards):
+        if card:
+            for code in card["codes"]:
+                by_code.setdefault(code, d)
+            if card["kind"] != "Pokemon":
+                by_name.setdefault(card["name"], d)
     deck = Counter()
-    for line in filter(None, map(str.strip, text.splitlines())):
-        count, rest = line.split(" ", 1)
-        deck[by_code[" ".join(rest.split()[-2:])]] += int(count)
+    for line in map(str.strip, text.splitlines()):
+        if not line or line.startswith("#"):
+            continue
+        count, *words = line.replace("’", "'").split()
+        keys = (by_code.get(" ".join(words[-2:])), by_name.get(" ".join(words)), by_name.get(" ".join(words[:-2])))
+        deck[next(d for d in keys if d is not None)] += int(count)
     return deck
 
 

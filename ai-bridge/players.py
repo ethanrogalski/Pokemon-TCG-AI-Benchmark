@@ -55,9 +55,9 @@ class RandomPlayer:
 class ModelPlayer:
     """Asks a Claude model. One turn plan, then one call for each decision that has a real choice."""
 
-    def __init__(self, client, model, deck, cards, plan=True):
+    def __init__(self, client, model, deck, cards, plan=True, say=print):
         self._client, self._model, self._deck, self._cards = client, model, deck, cards
-        self._plans = plan
+        self._plans, self._say = plan, say
         self._plan = (None, "")
         self.stats = {"calls": 0, "bad_answers": 0, "fallbacks": 0, "input_tokens": 0, "output_tokens": 0,
                       "cache_read_tokens": 0, "cache_write_tokens": 0}
@@ -95,7 +95,7 @@ class ModelPlayer:
         if not isinstance(steps, list):
             return ""
         text = "\n".join([str(plan.get("situation", ""))] + [f"  {k}. {s}" for k, s in enumerate(steps, 1)])
-        print(f"PLAN: {text}")
+        self._say(f"PLAN: {text}")
         return text
 
     @staticmethod

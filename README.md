@@ -36,12 +36,21 @@ uv run python play.py --a random --b rules --open      # free
 uv run python play.py --a haiku --b sonnet --open      # charges your Claude Platform or Bedrock account
 ```
 
+Or choose the players in the browser:
+
+```
+uv run python play.py --ui
+```
+
+"New game" lists the models next to the engine's own players and `human`, so you can also play against a model yourself. A game starts, and starts to cost money, when you press Start. "Stop game" ends it. Keep the command running while you play. The page of any other `play.py` game can start games in the same way. The `viewer` program by itself has no models.
+
 One command plays both sides. `--open` shows the game in the browser while it is played. `sonnet` is Sonnet 5.6 on the Claude Platform and Sonnet 4.5 on Bedrock, because 4.5 is retired on the Claude Platform. The exact model is saved with each game. The players are `haiku`, `sonnet`, `opus` or a full model ID of the service, and these free ones: `random`, `rules`, `search` and `search-strong`, the last three being the engine's own players.
 
 | Option | What it does |
 |---|---|
 | `--deck-a`, `--deck-b` | a deck from `ai-bridge/decks/` or a path to a `.txt` deck list |
 | `--provider` | `claude` or `bedrock`: who runs the models and charges you |
+| `--ui` | only opens the page |
 | `--games N` | plays N games, and the players swap seats after each one |
 | `--seed N` | deals the same cards again |
 | `--no-plan` | models skip the plan at the start of each turn, which saves calls |

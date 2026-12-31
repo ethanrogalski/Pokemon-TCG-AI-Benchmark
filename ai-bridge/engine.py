@@ -10,6 +10,7 @@ import urllib.request
 from pathlib import Path
 
 DEFAULT_DIR = Path(__file__).resolve().parents[2] / "ptcg-engine"
+DECKS = Path(__file__).resolve().parent / "decks"
 
 
 class EngineError(Exception):
@@ -26,8 +27,10 @@ class Engine:
             s.bind(("127.0.0.1", 0))
             port = s.getsockname()[1]
         self.url = f"http://127.0.0.1:{port}"
+        # The page offers our deck lists first, then the engine's own.
+        decks = os.pathsep.join(map(str, (DECKS, self.folder / "data" / "decks")))
         self._process = subprocess.Popen(
-            [str(program), str(port)], cwd=self.folder, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+            [str(program), str(port)], cwd=self.folder, env={"PTCG_DECKS": decks} | os.environ, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
         )
         self.cards = self._first_answer()
         self.version = subprocess.run(
@@ -65,17 +68,33 @@ class Engine:
         form = {"list0": decks[0], "list1": decks[1], "pilot0": pilots[0], "pilot1": pilots[1], "seed": seed}
         return self._call("POST", "/api/new", form=form)["id"]
 
-    def view(self, game, seat):
+    def view(self, game, seat, position=None):
         """The position as that seat may see it: hidden cards are left out by the engine."""
-        return self._call("GET", "/api/view", {"id": game, "seat": seat})
+        query = {"id": game, "seat": seat} | ({} if position is None else {"t": position})
+        return self._call("GET", "/api/view", query)
 
     def answer(self, game, seat, option, position):
         return self._call("POST", "/api/act", {"id": game, "seat": seat, "i": option, "t": position})
+
+    def stop(self, game, why):
+        self._call("POST", "/api/stop", {"id": game, "why": why})
+
+    def offer_models(self, models, note):
+        """Lists the models (name to model ID) in the page's "New game" dialog, with a note about them."""
+        pairs = [pair for name, title in models.items() for pair in (("name", name), ("title", title))]
+        self._call("POST", "/api/outside", form=[*pairs, ("note", note)])
+
+    def model_games(self):
+        """The games that were started in the page with a model."""
+        return self._call("GET", "/api/outside")
 
     def run_pilots(self, game):
         """Lets the engine's own pilots play until this program has to answer or the game is over."""
         while self._call("POST", "/api/step", {"id": game, "seat": 0, "mode": "game"})["more"]:
             pass
+
+    def page_link(self):
+        return self.url + "/"
 
     def watch_link(self, game):
         return f"{self.url}/#game={game}&seat=0&all=1&watch=1"

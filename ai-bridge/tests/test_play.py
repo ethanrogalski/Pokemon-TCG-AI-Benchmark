@@ -8,8 +8,11 @@ import os
 import random
 import re
 import sys
+import tempfile
 import threading
+import time
 import unittest
+from collections import Counter
 from contextlib import redirect_stdout
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -113,9 +116,71 @@ class PlayTest(unittest.TestCase):
                 return self.assertTrue(all("the options above it are gone" in a for a in asked))
         self.fail("no game asked for damage counters")
 
-    def test_deck_lists_have_60_cards(self):
-        for path in (play.HERE / "decks").glob("*.txt"):
-            self.assertEqual(board.parse_deck(path.read_text(encoding="utf-8"), self.engine.cards).total(), 60, path.name)
+    def page_game(self, folder, pilots, client):
+        """Starts a game as the page does. Returns its number and a function that waits for the saved record."""
+        self.page = Engine()  # its own, because PageGames plays every such game of an engine
+        self.addCleanup(self.page.__exit__)
+        results = Path(folder) / "games.jsonl"
+        with redirect_stdout(io.StringIO()), mock.patch.object(sys, "__stdout__", io.StringIO()):
+            play.PageGames(self.page, Service("bedrock", client), "costs money", True, results, Path(folder))
+            form = {"deck0": "dragapult", "deck1": "lucario", "pilot0": pilots[0], "pilot1": pilots[1], "seed": 4}
+            game = self.page._call("POST", "/api/new", form=form)["id"]
+
+        def saved():
+            for _ in range(600):
+                if results.exists() and results.read_text().endswith("\n"):
+                    return json.loads(results.read_text())
+                time.sleep(0.05)
+            self.fail("the game was not saved")
+        return game, saved
+
+    def test_a_model_plays_a_game_started_in_the_page(self):
+        r = random.Random(3)
+        with tempfile.TemporaryDirectory() as folder:
+            _, saved = self.page_game(folder, ["haiku", "random"], StandIn(lambda _, n: r.randrange(n)))
+            record = saved()
+            self.assertIn("PLAN: even", (Path(folder) / record["log"]).read_text())
+        self.assertEqual(record["status"], "finished", record["reason"])
+        self.assertEqual([p["by_engine"] for p in record["players"]], [False, True])
+        view = self.page.view(play.replay(self.page, record), 0)
+        self.assertEqual((view["result"]["text"], view["turn"]), (record["reason"], record["turns"]))
+
+    def test_a_person_plays_a_model_and_stops(self):
+        with tempfile.TemporaryDirectory() as folder:
+            game, saved = self.page_game(folder, ["human", "haiku"], StandIn(lambda *_: 0))
+            answered = 0
+            for _ in range(400):
+                view = self.page.view(game, 0)
+                if answered == 5:
+                    break
+                if view["decision"]["human"]:
+                    self.page.answer(game, 0, 0, view["t"])
+                    answered += 1
+                time.sleep(0.02)
+            time.sleep(1.5)
+            self.page.stop(game, "stopped by the user")
+            record = saved()
+        self.assertEqual(record["status"], "aborted")
+        self.assertIn("stopped by the user", record["reason"])
+        self.assertGreaterEqual(len(record["moves"]), 5)
+
+    def test_the_page_learns_that_a_model_failed(self):
+        def fail(*_):
+            raise anthropic.APIConnectionError(request=httpx.Request("POST", "http://test"))
+        with tempfile.TemporaryDirectory() as folder:
+            game, saved = self.page_game(folder, ["haiku", "random"], StandIn(fail))
+            self.assertEqual(saved()["status"], "aborted")
+            time.sleep(0.3)
+        self.assertIn("APIConnectionError", self.page.view(game, 0)["stopped"])
+
+    def test_every_deck_in_the_page_is_read_as_the_engine_reads_it(self):
+        for deck in self.engine._call("GET", "/api/meta")["decks"]:
+            game = self.engine.new_game([deck["text"]] * 2, ["human", "human"], 1)
+            me = self.engine._call("GET", "/api/view", {"id": game, "seat": 0, "all": 1})["players"][0]
+            # Before the first decision every card is in the hand, the deck or the Prize cards.
+            dealt = Counter(c["d"] for pile in ("hand", "deckCards", "prizeCards") for c in me[pile] or [])
+            self.assertEqual(dealt.total(), 60, deck["name"])
+            self.assertEqual(board.parse_deck(deck["text"], self.engine.cards), dealt, deck["name"])
 
     def test_the_key_in_use_decides_who_pays(self):
         keys = {"AWS_BEARER_TOKEN_BEDROCK": "a", "AWS_REGION": "us-east-1", "ANTHROPIC_API_KEY": "c"}
