@@ -28,7 +28,7 @@ class TournamentCreate(BaseModel):
 
 class MatchResult(BaseModel):
     winner_participant_id: int
-    game_id: Optional[str] = None  # ptcg-server game ID for replay lookup
+    game_id: Optional[str] = None  # game ID in ai-bridge/results/games.jsonl for replay lookup
 
 
 # ---------------------------------------------------------------------------

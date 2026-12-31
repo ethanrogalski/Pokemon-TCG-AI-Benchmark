@@ -177,7 +177,7 @@ export default function HomePage() {
 
         {/* Footer */}
         <p className="text-xs text-muted-teal-700 opacity-60 tracking-wide">
-          Built on the Twinleaf engine
+          Built on ptcg-engine
         </p>
       </div>
     </div>

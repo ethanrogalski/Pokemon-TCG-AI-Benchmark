@@ -38,8 +38,6 @@ Thumbs.db
 .claude/
 .cursorignore
 
-.claude/commands/implement-set.md
-Set_Up_DBeaver.md
 src/**/*.md
 CLAUDE.md
 
@@ -52,23 +50,6 @@ blackbox.py
 
 # Node.js
 node_modules
-
-# Output
-
-# PTCGO local extract dumps / venv (reference only; do not ship)
-tools/ptcgo-extract/.venv/
-tools/ptcgo-extract/out/
-
-# artofpkm/TCGdex scrape cache (derived data; do not ship)
-scripts/jp-card-images/
-
-# Specific Sets
-/.kiro
-/.freebuff
-MEMORY_OPTIMIZATION_GUIDE.md
-frontend-cleanup-report.md
-fetch-set-cards.sh
-fetch-all-sets.sh
 
 # Saved games of the bots
 ai-bridge/results/

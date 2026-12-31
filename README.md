@@ -57,8 +57,6 @@ Run the tests with `uv run python -m unittest discover tests`. They use no paid 
 
 Oliver Rogalski for ptcg-engine, the game engine.
 
-Twinleaf.gg for the open-source engine that the project used until December 2026.
-
 ClaudeAI for assisting in much of the code creation
 
 GitHub Copilot for marginal assistance in code reviews.
