@@ -65,19 +65,3 @@ Run the tests with `uv run python -m unittest discover tests`. They use no paid 
 ### Credits:
 
 Oliver Rogalski for ptcg-engine, the game engine.
-
-ClaudeAI for assisting in much of the code creation
-
-GitHub Copilot for marginal assistance in code reviews.
-
--------
-
-# Developers
-
-Howard Chen: Worked on the AI-Bridge
-
-Ethan Rogalski: Worked on the AI-Bridge
-
-Davi Yoo: Worked on the Frontend
-
-Ravi Patel: Worked on the Frontend
