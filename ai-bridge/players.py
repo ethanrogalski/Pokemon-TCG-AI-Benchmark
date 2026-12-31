@@ -80,8 +80,8 @@ def thinking(model):
 class Model:
     """Calls a Claude model that answers with a tool, and counts the tokens."""
 
-    def __init__(self, client, model, system, tools):
-        self._client, self._model, self._system, self._tools = client, model, system, tools
+    def __init__(self, client, model, system):
+        self._client, self._model, self._system = client, model, system
         self.stats = {"calls": 0, "bad_answers": 0, "fallbacks": 0, "input_tokens": 0, "output_tokens": 0,
                       "cache_read_tokens": 0, "cache_write_tokens": 0}
 
@@ -105,7 +105,7 @@ class Model:
                 max_tokens=MAX_TOKENS,
                 thinking=thinking(self._model),
                 system=self._system,
-                tools=self._tools,
+                tools=[tool],  # with the other one there too, some models plan when they are asked to choose
                 tool_choice={"type": "auto"},  # a forced tool would skip the thinking, and Claude 5 models reject it
                 messages=[{"role": "user", "content": prompt}],
             )
@@ -129,7 +129,7 @@ def choose_deck(client, model, decks, cards, rng):
     """A model reads all decks (name to list text) and brings one. Returns its name, the reason and the token counts."""
     names = rng.sample(sorted(decks), len(decks))
     text = board.deck_choice([(n.replace("_", " "), board.parse_deck(decks[n], cards)) for n in names], cards)
-    asked = Model(client, model, DECK_RULES, [DECK_TOOL])
+    asked = Model(client, model, DECK_RULES)
     answer = asked.pick(f"{text}\n\nAnswer with choose_deck.", DECK_TOOL, "deck", len(names))
     if answer is None:
         return rng.choice(names), "FALLBACK: the model gave no valid deck", asked.stats
@@ -144,7 +144,7 @@ class ModelPlayer(Model):
         self._plan = (None, "")
         # The same for the whole game, so it is cached and later calls pay a tenth for it.
         text = f"{RULES}\n\n# Your deck\n\nYour 60 cards, with their text:\n\n{board.deck_text(deck, cards)}"
-        super().__init__(client, model, [{"type": "text", "text": text, "cache_control": {"type": "ephemeral"}}], [PLAN_TOOL, CHOOSE_TOOL])
+        super().__init__(client, model, [{"type": "text", "text": text, "cache_control": {"type": "ephemeral"}}])
 
     def choose(self, view):
         options = view["decision"]["options"]

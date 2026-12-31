@@ -43,7 +43,7 @@ class StandIn:
 
     def create(self, **request):
         self.requests.append(request)
-        name = "plan_turn" if "with plan_turn" in request["messages"][0]["content"] else "choose_option"
+        name, = (t["name"] for t in request["tools"])
         if name == "plan_turn":
             given = {"situation": "even", "steps": ["attach", "attack"]}
         else:
@@ -252,6 +252,8 @@ class PlayTest(unittest.TestCase):
         self.assertEqual([(p["provider"], p["model"], p["fallbacks"]) for p in record["players"]],
                          [("claude", "claude-haiku-4-5", 0), ("claude", "claude-sonnet-5-6", 0)])
         self.assertEqual({(path, key) for path, key, _ in seen}, {("/v1/messages", "test-key")})
+        # A model that has the other tool too may use that one.
+        self.assertEqual({tuple(t["name"] for t in q["tools"]) for _, _, q in seen}, {("plan_turn",), ("choose_option",)})
         # Both think. A forced tool would prevent that.
         self.assertEqual({(q["model"], q["thinking"]["type"], q["tool_choice"]["type"]) for _, _, q in seen},
                          {("claude-haiku-4-5", "enabled", "auto"), ("claude-sonnet-5-6", "adaptive", "auto")})
