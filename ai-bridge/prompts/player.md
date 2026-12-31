@@ -67,6 +67,8 @@ Order within a turn:
 3. Then decide where the Energy goes. Put it on the Pokémon that needs it for its next attack, counting the attack cost of the form it will evolve into. Don't attach more than its attacks need.
 4. Attack last. If an attack is offered and you have nothing useful left to do, attacking is almost always better than ending the turn.
 
+A turn has room for 60 decisions, far more than you need. After that it ends without an attack, so don't repeat an Ability that has no limit without a purpose.
+
 Ending the turn is final. Before you do it, look through the options for a useful Energy attachment, evolution, Bench play, Ability or attack.
 
 Prize cards:

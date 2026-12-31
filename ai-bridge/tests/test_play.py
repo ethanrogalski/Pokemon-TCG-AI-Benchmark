@@ -26,6 +26,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import board
 import play
 from engine import Engine
+from models import MODELS, PRICES
+from players import thinking
 from service import Service, ServiceError, choose_service
 
 DECKS = ["dragapult", "lucario"]
@@ -41,7 +43,7 @@ class StandIn:
 
     def create(self, **request):
         self.requests.append(request)
-        name = request["tool_choice"]["name"]
+        name = "plan_turn" if "with plan_turn" in request["messages"][0]["content"] else "choose_option"
         if name == "plan_turn":
             given = {"situation": "even", "steps": ["attach", "attack"]}
         else:
@@ -157,7 +159,7 @@ class PlayTest(unittest.TestCase):
                     self.page.answer(game, 0, 0, view["t"])
                     answered += 1
                 time.sleep(0.02)
-            time.sleep(1.5)
+            time.sleep(4)  # the program looks for an answer twice a second
             self.page.stop(game, "stopped by the user")
             record = saved()
         self.assertEqual(record["status"], "aborted")
@@ -172,6 +174,22 @@ class PlayTest(unittest.TestCase):
             self.assertEqual(saved()["status"], "aborted")
             time.sleep(0.3)
         self.assertIn("APIConnectionError", self.page.view(game, 0)["stopped"])
+
+    def test_a_turn_that_never_ends_is_cut(self):
+        class Endless(play.RandomPlayer):
+            """Moves Energy around for as long as it can. Mega Venusaur ex allows that without limit."""
+            asked = Counter()
+
+            def choose(self, view):
+                self.asked[view["turn"]] += 1
+                moves = [o["i"] for o in view["decision"]["options"] if "Solar Transfer" in o["label"]]
+                return (moves[0], "") if moves else super().choose(view)
+
+        with mock.patch.object(play, "RandomPlayer", Endless), redirect_stdout(io.StringIO()):
+            record = play.play_game(self.engine, ["random", "random"], ["top10/mega_venusaur"] * 2, 1, False)
+        self.assertEqual(record["status"], "finished", record["reason"])
+        self.assertEqual(max(Endless.asked.values()), play.TURN_LIMIT)
+        self.assertGreater(sum(p["cut_turns"] for p in record["players"]), 0)
 
     def test_every_deck_in_the_page_is_read_as_the_engine_reads_it(self):
         for deck in self.engine._call("GET", "/api/meta")["decks"]:
@@ -234,9 +252,14 @@ class PlayTest(unittest.TestCase):
         self.assertEqual([(p["provider"], p["model"], p["fallbacks"]) for p in record["players"]],
                          [("claude", "claude-haiku-4-5", 0), ("claude", "claude-sonnet-5-6", 0)])
         self.assertEqual({(path, key) for path, key, _ in seen}, {("/v1/messages", "test-key")})
-        # Claude 5 models reject a forced tool.
-        self.assertEqual({(q["model"], q["tool_choice"]["type"]) for _, _, q in seen},
-                         {("claude-haiku-4-5", "tool"), ("claude-sonnet-5-6", "auto")})
+        # Both think. A forced tool would prevent that.
+        self.assertEqual({(q["model"], q["thinking"]["type"], q["tool_choice"]["type"]) for _, _, q in seen},
+                         {("claude-haiku-4-5", "enabled", "auto"), ("claude-sonnet-5-6", "adaptive", "auto")})
+
+    def test_models_get_the_kind_of_thinking_they_know(self):
+        """From "Thinking types by model" in the Claude documentation. The other kind is an error."""
+        fixed = {m for m in [*PRICES, *MODELS["bedrock"].values()] if thinking(m)["type"] == "enabled"}
+        self.assertEqual(fixed, {"claude-opus-4-5", "claude-haiku-4-5", MODELS["bedrock"]["haiku"], MODELS["bedrock"]["sonnet"]})
 
 
 if __name__ == "__main__":

@@ -29,8 +29,9 @@ class Engine:
         self.url = f"http://127.0.0.1:{port}"
         # The page offers our deck lists first, then the engine's own.
         decks = os.pathsep.join(map(str, (DECKS, self.folder / "data" / "decks")))
+        # Ctrl+C reaches every program of the terminal. The engine ignores it, so a running game can still be finished.
         self._process = subprocess.Popen(
-            [str(program), str(port)], cwd=self.folder, env={"PTCG_DECKS": decks} | os.environ, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+            ["/bin/sh", "-c", 'trap "" INT; exec "$0" "$1"', str(program), str(port)], cwd=self.folder, env={"PTCG_DECKS": decks} | os.environ, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
         )
         self.cards = self._first_answer()
         self.version = subprocess.run(

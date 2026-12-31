@@ -21,13 +21,14 @@ from dotenv import load_dotenv
 import board
 from engine import Engine, EngineError
 from models import MODELS
-from players import ModelPlayer, ModelStopped, RandomPlayer
+from players import ModelPlayer, ModelStopped, RandomPlayer, safe
 from service import KEYS, TITLES, ServiceError, choose_service
 
 HERE = Path(__file__).resolve().parent
 PILOTS = ("rules", "search", "search-strong")  # played by the engine itself, free
 PERSON = "human"  # someone who plays in the page
 MAX_DECISIONS = 3000
+TURN_LIMIT = 60  # decisions. Some Abilities have no limit, and each use would be a paid call. Normal turns stay below 25
 SAVING = threading.Lock()
 
 
@@ -67,12 +68,12 @@ def make_player(name, deck, cards, seed, plan, service, say):
     return ModelPlayer(service.client, service.model_id(name), board.parse_deck(deck, cards), cards, plan, say)
 
 
-def play_game(engine, names, deck_names, seed, plan, service=None, on_start=lambda game: None):
+def play_game(engine, names, deck_names, seed, plan, service=None, on_start=lambda game: None, say=print):
     """One game. `names` and `deck_names` go by seat. Returns the record that is saved."""
     decks = [read_deck(d) for d in deck_names]
     game = engine.new_game(decks, ["human" if not is_pilot(n) else n for n in names], seed)
     on_start(game)
-    return run_game(engine, game, names, [is_pilot(n) for n in names], deck_names, decks, seed, plan, service)
+    return run_game(engine, game, names, [is_pilot(n) for n in names], deck_names, decks, seed, plan, service, say)
 
 
 def wait_for_person(engine, game, seat, position):
@@ -88,7 +89,7 @@ def run_game(engine, game, names, by_engine, deck_names, decks, seed, plan, serv
     """Plays a game that the engine has dealt. `by_engine` tells which seats the engine plays itself."""
     players = [None if by_engine[k] or names[k] == PERSON else make_player(names[k], decks[k], engine.cards, seed + k, plan, service, say)
                for k in (0, 1)]
-    started, moves, error, turn = time.time(), [], None, None
+    started, moves, error, turn, taken, cut = time.time(), [], None, None, 0, (set(), set())
     try:
         while len(moves) < MAX_DECISIONS:
             if any(by_engine):
@@ -99,14 +100,19 @@ def run_game(engine, game, names, by_engine, deck_names, decks, seed, plan, serv
             seat = view["decision"]["player"]
             view = engine.view(game, seat)
             if view["turn"] != turn:
-                turn = view["turn"]
+                turn, taken = view["turn"], 0
                 say(f"\n=== Turn {turn}: Player {view['cur'] + 1} ({names[view['cur']]}) ===")
             if names[seat] == PERSON:
                 option, text = wait_for_person(engine, game, seat, view["t"])
                 say(f"P{seat + 1} {text}")
                 moves.append(option)
                 continue
-            option, reason = players[seat].choose(view)
+            taken += 1
+            if taken > TURN_LIMIT:
+                option, reason = safe(view["decision"]["options"]), f"TURN LIMIT: more than {TURN_LIMIT} decisions"
+                cut[seat].add(turn)
+            else:
+                option, reason = players[seat].choose(view)
             label = board.option_text(view["decision"]["options"][option])
             say(f"P{seat + 1} {view['decision']['question']}: {label}" + (f"  // {reason}" if reason else ""))
             engine.answer(game, seat, option, view["t"])
@@ -132,7 +138,7 @@ def run_game(engine, game, names, by_engine, deck_names, decks, seed, plan, serv
             {"seat": k, "player": names[k], "model": service.model_id(names[k]) if models[k] else None,
              "provider": service.name if models[k] else None, "by_engine": by_engine[k],
              "deck": deck_names[k], "deck_hash": hashlib.sha256(decks[k].encode()).hexdigest()[:12],
-             "prizes_left": view["players"][k]["prizes"], **(players[k].stats if players[k] else {})}
+             "prizes_left": view["players"][k]["prizes"], "cut_turns": len(cut[k]), **(players[k].stats if players[k] else {})}
             for k in (0, 1)
         ],
         "turn_plans": plan,

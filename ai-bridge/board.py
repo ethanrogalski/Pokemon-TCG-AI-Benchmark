@@ -56,6 +56,15 @@ def deck_text(deck, cards):
     return "\n".join(f"- {n}x {card_text(cards[d])}" for d, n in deck.items())
 
 
+def deck_choice(decks, cards):
+    """Several decks to choose from: `decks` is a list of (title, deck). The text of each card is given once."""
+    lines = []
+    for k, (title, deck) in enumerate(decks):
+        lines += [f"DECK {k}: {title}", "  " + ", ".join(f"{n}x {cards[d]['name']}" for d, n in deck.items()), ""]
+    used = sorted({d for _, deck in decks for d in deck})
+    return "\n".join(lines + ["TEXT OF ALL CARDS IN THESE DECKS:"] + [f"- {card_text(cards[d])}" for d in used])
+
+
 def _names(ids, cards):
     counts = Counter(cards[d]["name"] for d in ids)
     return ", ".join(f"{n}x {name}" if n > 1 else name for name, n in counts.items()) or "none"
